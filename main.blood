@@ -1,13 +1,13 @@
-/// WoW Price-Checker: keeps one JSON snapshot of professions, recipes,
+/// WoW Profession Leveling Price-Checker: keeps one JSON snapshot of professions, recipes,
 /// materials and auction-house prices in `web/data.json` (shared with the
 /// static web planner), and computes the cheapest cost to level each profession.
 ///
 /// Real-data source: Umbral Market's WoW Forever API:
 ///   https://umbralmarket.com/api/forever/v1
 /// Required attribution: Data by Umbral Market (https://umbralmarket.com/forever).
-namespace wow_price_checker
+namespace wow_profession_leveling_price_checker
 
-priv const APP_NAME: str = "wow-price-checker"
+priv const APP_NAME: str = "wow-profession-leveling-price-checker"
 priv const VERSION: str = "0.4.0"
 priv const STORE_FILE: str = "web/data.json"
 priv const UMBRAL_BASE: str = "https://umbralmarket.com/api/forever/v1"
@@ -411,7 +411,7 @@ priv fn make_client_request(url: str, total_ms: u64, max_bytes: u64) -> http.Cli
 
 priv fn fetch_text(url: str) -> str needs { http.Client } fails { http.ClientError } {
     let req: http.ClientRequest = try {
-        make_client_request(url, 60_000, 16 * 1024 * 1024).with_header("User-Agent", "wow-price-checker/${VERSION}")?
+        make_client_request(url, 60_000, 16 * 1024 * 1024).with_header("User-Agent", "wow-profession-leveling-price-checker/${VERSION}")?
     } catch {
         http.InvalidHeader.EmptyName => make_client_request(url, 60_000, 16 * 1024 * 1024),
         http.InvalidHeader.BadNameByte { .. } => make_client_request(url, 60_000, 16 * 1024 * 1024),
@@ -426,7 +426,7 @@ priv fn fetch_text(url: str) -> str needs { http.Client } fails { http.ClientErr
 /// Fetch an AH price payload from `url` and decode it.
 pub fn fetch_ah_prices(url: str) -> Vec<AhPrice> needs { http.Client } fails { http.ClientError } {
     let req: http.ClientRequest = try {
-        make_client_request(url, 30_000, 4 * 1024 * 1024).with_header("User-Agent", "wow-price-checker/${VERSION}")?
+        make_client_request(url, 30_000, 4 * 1024 * 1024).with_header("User-Agent", "wow-profession-leveling-price-checker/${VERSION}")?
     } catch {
         http.InvalidHeader.EmptyName => make_client_request(url, 30_000, 4 * 1024 * 1024),
         http.InvalidHeader.BadNameByte { .. } => make_client_request(url, 30_000, 4 * 1024 * 1024),
@@ -1524,7 +1524,7 @@ priv fn execute(c: Cli) -> Result<(), str> needs { std.sys.Host } {
     let display_ruleset: str = canonical_ruleset(c.ruleset)
     let display_faction: str = canonical_faction(c.faction)
 
-    let summary: str = "=== WoW Price-Checker Cache ===\n"
+    let summary: str = "=== WoW Profession Leveling Price-Checker Cache ===\n"
     summary.push("Ruleset       : ${display_ruleset}\n")
     summary.push("Faction       : ${display_faction}\n")
     summary.push("Professions   : ${stats.professions} matching (${stats.total_professions} total)\n")

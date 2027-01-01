@@ -1,7 +1,7 @@
 Package {
-    name: "wow-price-checker"
+    name: "wow-profession-leveling-price-checker"
     version: "0.4.0"
-    entry: "wow_price_checker.main"
+    entry: "wow_profession_leveling_price_checker.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

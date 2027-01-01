@@ -1,6 +1,6 @@
 /// Single JSON snapshot store shared by the CLI, the native tests and the
 /// WebAssembly web planner. No SQLite: the snapshot is the one source of truth.
-namespace wow_price_checker
+namespace wow_profession_leveling_price_checker
 
 /// Load the JSON snapshot; a missing file is an empty snapshot.
 pub fn load_store(path: str) -> Snapshot needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {

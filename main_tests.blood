@@ -1,4 +1,4 @@
-namespace wow_price_checker
+namespace wow_profession_leveling_price_checker
 
 /// Three professions covering `all` and faction-specific professions plus two rulesets.
 priv fn sample_seed() -> Seed {

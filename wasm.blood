@@ -1,6 +1,6 @@
 /// WebAssembly planner exports for the static web interface.
-/// Build: blood build wow_price_checker.wasm_root --cdylib --target wasm32-unknown-unknown -o web/planner.wasm
-namespace wow_price_checker
+/// Build: blood build wow_profession_leveling_price_checker.wasm_root --cdylib --target wasm32-unknown-unknown -o web/planner.wasm
+namespace wow_profession_leveling_price_checker
 
 /// One row of the `wpc_list` response.
 @derive(std.Json)

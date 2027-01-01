@@ -1,4 +1,4 @@
-# WoW Price‑Checker
+# WoW Profession Leveling Price‑Checker
 
 A [Blood](https://github.com/anomalyco/blood) CLI and static WebAssembly web planner that estimate the cost of leveling World of Warcraft: Forever professions using real recipes, real auction‑house prices, trainer rank fees, and character‑level gates.
 
@@ -15,7 +15,7 @@ The primary mode is `--sync`, which fetches:
 > **Attribution and API terms:** Price data is by Umbral Market - https://umbralmarket.com/forever
 > The tool prints this credit with price output, as required by the API terms.
 > Per https://umbralmarket.com/forever/developers#terms (also in `developers.txt`): wherever the prices appear, show a visible link "Data by Umbral Market" to https://umbralmarket.com/forever; link item names to `https://umbralmarket.com/forever/item/{id}`; send a User-Agent naming the tool; keep requests gentle (about one per auction house per hour is enough); do not sell or re-publish the data as your own price feed or API.
-> CLI requests send `User-Agent: wow-price-checker/0.4.0` (browser fetches use the browser's own User-Agent); the web interface shows the attribution link in each pricing panel and links recipe names to their Umbral Market item pages.
+> CLI requests send `User-Agent: wow-profession-leveling-price-checker/0.4.0` (browser fetches use the browser's own User-Agent); the web interface shows the attribution link in each pricing panel and links recipe names to their Umbral Market item pages.
 
 The API is free and needs no key. `--seed`, `--ah-file`, and `--ah-url` remain available for custom/offline data.
 
@@ -51,11 +51,11 @@ blood run . -- --refresh-prices --ruleset rp --faction alliance
 
 `blood run .` reads and writes the single JSON snapshot `web/data.json` in the project's `web/` folder (run from the project directory). It holds both the profession catalog and the AH price cache, and is shared with the static web UI; there is no database file.
 
-Build a standalone binary (default entry `wow_price_checker.main`):
+Build a standalone binary (default entry `wow_profession_leveling_price_checker.main`):
 
 ```sh
-blood build -o wow-price-checker
-./wow-price-checker --sync --list
+blood build -o wow-profession-leveling-price-checker
+./wow-profession-leveling-price-checker --sync --list
 ```
 
 ## CLI flags
@@ -103,7 +103,7 @@ All costs are stored/calculated in **copper** and displayed as `1g 23s 45c` (nev
 `--sync --list` prints a cache summary plus a table like:
 
 ```text
-=== WoW Price-Checker Cache ===
+=== WoW Profession Leveling Price-Checker Cache ===
 Ruleset       : rp
 Faction       : alliance
 Professions   : 12 matching (12 total)
@@ -314,14 +314,14 @@ A JSON array of `{name, price, updated_at}`; optional `item_id`. `price` is copp
 `--list` and `--plan` already refresh prices older than an hour automatically, so a scheduled job is optional (useful to keep the cache warm even when nobody runs the tool). Run the price-only refresh (catalog entries are left untouched):
 
 ```cron
-0 * * * * cd /path/to/wow-price-checker && /path/to/wow-price-checker --refresh-prices --ruleset rp --faction alliance --region eu >/dev/null 2>>ah-refresh.log
+0 * * * * cd /path/to/wow-profession-leveling-price-checker && /path/to/wow-profession-leveling-price-checker --refresh-prices --ruleset rp --faction alliance --region eu >/dev/null 2>>ah-refresh.log
 ```
 
 Windows Task Scheduler:
 
 ```powershell
-schtasks /Create /SC HOURLY /TN "WoW Price Checker AH Refresh" ^
-  /TR "\"C:\path\to\wow-price-checker.exe\" --refresh-prices --ruleset rp --faction alliance --region eu"
+schtasks /Create /SC HOURLY /TN "WoW Profession Leveling Price Checker AH Refresh" ^
+  /TR "\"C:\path\to\wow-profession-leveling-price-checker.exe\" --refresh-prices --ruleset rp --faction alliance --region eu"
 ```
 
 From source: `blood run . -- --refresh-prices --ruleset rp --faction alliance --region eu` (run from the project directory). Use `--sync` occasionally/after game updates to refresh recipes as well. The CLI resolves `web/data.json` relative to the current working directory, so scheduled jobs must run with the project directory as their working directory.
@@ -348,7 +348,7 @@ refreshes do not write back to the server's `web/data.json`; run the CLI `--sync
 blood run . -- --refresh-prices --ruleset rp --faction alliance --region eu
 
 # (Re)build the WebAssembly planner (needs Clang + wasm-ld)
-blood build wow_price_checker.wasm_root --cdylib --target wasm32-unknown-unknown -o web/planner.wasm
+blood build wow_profession_leveling_price_checker.wasm_root --cdylib --target wasm32-unknown-unknown -o web/planner.wasm
 
 # Serve the static folder over HTTP (fetch() needs http://, not file://)
 npx serve web
