@@ -1,0 +1,569 @@
+/// WebAssembly planner exports for the static web interface.
+/// Build: blood build wow_price_checker.wasm_root --cdylib --target wasm32-unknown-unknown -o web/planner.wasm
+namespace wow_price_checker
+
+/// One row of the `wpc_list` response.
+@derive(std.Json)
+pub struct ListRow {
+    pub name: str,
+    pub ruleset: str,
+    pub faction: str,
+    pub cheapest: Option<i64> = .None,
+    pub cheapest_text: str = "",
+    pub note: str = "",
+}
+
+/// Response of `wpc_list`.
+@derive(std.Json)
+pub struct ListResponse {
+    pub ok: bool = true,
+    pub error: str = "",
+    pub ruleset: str = "",
+    pub faction: str = "",
+    pub character_level: i64 = 0,
+    pub from_skill: i64 = 0,
+    pub to_skill: i64 = 0,
+    pub rows: Vec<ListRow> = [],
+}
+
+/// One rank requirement row of the `wpc_plan` response.
+@derive(std.Json)
+pub struct RankRow {
+    pub rank: str,
+    pub at_skill: i64,
+    pub character_level: i64,
+    pub cost: i64,
+    pub cost_text: str,
+    pub source: str,
+}
+
+/// One reagent line of a recipe step.
+@derive(std.Json)
+pub struct MaterialRow {
+    pub name: str,
+    pub item_id: Option<i64> = .None,
+    pub quantity: i64,
+}
+
+/// One recipe step row of the `wpc_plan` response.
+@derive(std.Json)
+pub struct StepRow {
+    pub recipe: str,
+    pub item_id: Option<i64> = .None,
+    pub product_quantity: i64 = 1,
+    pub needs_recipe_item: bool = false,
+    pub materials: Vec<MaterialRow> = [],
+    pub from_skill: i64,
+    pub to_skill: i64,
+    pub crafts: f64,
+    pub crafts_text: str,
+    pub craft_cost: i64,
+    pub craft_cost_text: str,
+    pub recipe_cost: i64,
+    pub recipe_cost_text: str,
+    pub total: i64,
+    pub total_text: str,
+    pub reuse_savings: i64 = 0,
+    pub reuse_savings_text: str = "",
+}
+
+/// Response of `wpc_plan`.
+@derive(std.Json)
+pub struct PlanResponse {
+    pub ok: bool = true,
+    pub error: str = "",
+    pub message: str = "",
+    pub profession: str = "",
+    pub ruleset: str = "",
+    pub faction: str = "",
+    pub character_level: i64 = 0,
+    pub gathering: bool = false,
+    pub start_skill: i64 = 0,
+    pub max_skill: i64 = 0,
+    pub covered: i64 = 0,
+    pub required_character_level: i64 = 0,
+    pub trainer_total: i64 = 0,
+    pub trainer_total_text: str = "",
+    pub recipe_total: i64 = 0,
+    pub recipe_total_text: str = "",
+    pub total: i64 = 0,
+    pub total_text: str = "",
+    pub reuse_total: i64 = 0,
+    pub reuse_total_text: str = "",
+    pub ranks: Vec<RankRow> = [],
+    pub steps: Vec<StepRow> = [],
+    pub credit: str = "",
+}
+
+/// Response of `wpc_resolve_set`.
+@derive(std.Json)
+pub struct SetResponse {
+    pub ok: bool = true,
+    pub error: str = "",
+    pub set: str = "",
+    pub label: str = "",
+    pub empty: bool = false,
+}
+
+/// Response of `wpc_apply_prices` / `wpc_apply_catalog`.
+@derive(std.Json)
+pub struct SyncResponse {
+    pub ok: bool = true,
+    pub error: str = "",
+    pub updated: u64 = 0,
+}
+
+priv fn write_json(text: str, mut out: [u8]) -> i32 {
+    let n: u64 = text.len()
+    if n > out.len() {
+        let needed: i32 = std.u64.to_i32(n)
+        return 0 - needed
+    }
+    let i: u64 = 0
+    while i < n {
+        out[i] = std.text.byte(text, i)
+        i += 1
+    }
+    std.u64.to_i32(n)
+}
+
+priv fn list_row_from(row: ProfessionCost) -> ListRow {
+    let cheapest: Option<i64> = if row.cheapest is .Some(cost) { .Some(cost) } else { .None }
+    let text: str = listing_cost_cell(row)
+    ListRow {
+        name: row.name.clone(),
+        ruleset: row.ruleset.clone(),
+        faction: row.faction.clone(),
+        cheapest,
+        cheapest_text: text,
+        note: row.note.clone(),
+    }
+}
+
+priv fn list_json(snapshot: Snapshot, ruleset: [u8], faction: [u8], character_level: i32, from_skill: i32, to_skill: i32) -> str {
+    let ruleset_text: str = std.text.from_utf8_lossy(ruleset)
+    let faction_text: str = std.text.from_utf8_lossy(faction)
+    let level: i64 = std.i32.to_i64(character_level)
+    let from: i64 = std.i32.to_i64(from_skill)
+    let to: i64 = std.i32.to_i64(to_skill)
+    let display_ruleset: str = canonical_ruleset(ruleset_text)
+    let display_faction: str = canonical_faction(faction_text)
+    if from < 1 || from >= MAX_SKILL {
+        return std.json.encode(ListResponse {
+            ok: false,
+            error: "--from-skill must be between 1 and 299",
+            ruleset: display_ruleset,
+            faction: display_faction,
+            character_level: level,
+            from_skill: from,
+            to_skill: to,
+        })
+    }
+    if to != 0 {
+        if to <= from || to > MAX_SKILL {
+            return std.json.encode(ListResponse {
+                ok: false,
+                error: "--to-skill must be greater than --from-skill and at most 300",
+                ruleset: display_ruleset,
+                faction: display_faction,
+                character_level: level,
+                from_skill: from,
+                to_skill: to,
+            })
+        }
+    }
+    let prices: Map<str, i64> = price_map_for(snapshot, ruleset_text, faction_text)
+    let computed: Option<Vec<ProfessionCost>> = try {
+        .Some(profession_costs_from(snapshot.professions.view_of(), prices, ruleset_text, faction_text, level, from, to)?)
+    } catch {
+        std.Overflow { .. } => .None,
+    }
+    match computed {
+        .None => std.json.encode(ListResponse {
+            ok: false,
+            error: "cost calculation overflowed",
+            ruleset: display_ruleset,
+            faction: display_faction,
+            character_level: level,
+            from_skill: from,
+            to_skill: to,
+        }),
+        .Some(costs) => {
+            let rows: Vec<ListRow> = []
+            for row in costs {
+                rows.push(list_row_from(row))
+            }
+            std.json.encode(ListResponse {
+                ok: true,
+                ruleset: display_ruleset,
+                faction: display_faction,
+                character_level: level,
+                from_skill: from,
+                to_skill: to,
+                rows,
+            })
+        },
+    }
+}
+
+priv fn find_profession_index(professions: [ProfessionData], prof_name: str, ruleset: str, faction: str) -> Option<u64> {
+    let want_ruleset: str = canonical_ruleset(ruleset)
+    let want_faction: str = canonical_faction(faction)
+    let i: u64 = 0
+    let n: u64 = professions.len()
+    while i < n {
+        let p: ProfessionData = professions[i]
+        let name_ok: bool = std.text.eq_ignore_ascii_case(p.name, prof_name)
+        let ruleset_ok: bool = want_ruleset == "all"
+            || std.text.eq_ignore_ascii_case(p.ruleset, "all")
+            || std.text.eq_ignore_ascii_case(p.ruleset, want_ruleset)
+        let faction_ok: bool = want_faction == "all"
+            || std.text.eq_ignore_ascii_case(p.faction, "all")
+            || std.text.eq_ignore_ascii_case(p.faction, want_faction)
+        if name_ok && ruleset_ok && faction_ok {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn plan_error(message: str, profession: str, ruleset: str, faction: str, character_level: i64) -> str {
+    std.json.encode(PlanResponse {
+        ok: false,
+        error: message.clone(),
+        profession: profession.clone(),
+        ruleset: ruleset.clone(),
+        faction: faction.clone(),
+        character_level,
+    })
+}
+
+priv fn plan_json(snapshot: Snapshot, ruleset: [u8], faction: [u8], profession: [u8], character_level: i32, from_skill: i32, to_skill: i32) -> str {
+    let ruleset_text: str = std.text.from_utf8_lossy(ruleset)
+    let faction_text: str = std.text.from_utf8_lossy(faction)
+    let prof_text: str = std.text.from_utf8_lossy(profession)
+    let display_ruleset: str = canonical_ruleset(ruleset_text)
+    let display_faction: str = canonical_faction(faction_text)
+    let level: i64 = std.i32.to_i64(character_level)
+    let from: i64 = std.i32.to_i64(from_skill)
+    let to: i64 = std.i32.to_i64(to_skill)
+
+    let found_index: Option<u64> = find_profession_index(snapshot.professions.view_of(), prof_text, ruleset_text, faction_text)
+    let .Some(pi) = found_index else {
+        return std.json.encode(PlanResponse {
+            ok: false,
+            error: "no profession named '${prof_text}' for ruleset '${display_ruleset}' and faction '${display_faction}'",
+            profession: prof_text.clone(),
+            ruleset: display_ruleset,
+            faction: display_faction,
+            character_level: level,
+        })
+    }
+    let .Some(p) = snapshot.professions.get_view(pi) else {
+        return plan_error("profession lookup failed", prof_text, display_ruleset, display_faction, level)
+    }
+    if p.skills.len() > 0 {
+        return plan_error("profession '${p.name}' uses seed skill data; run --sync for a recipe plan", p.name, display_ruleset, display_faction, level)
+    }
+    if profession_is_gathering(p.slug) {
+        return std.json.encode(PlanResponse {
+            ok: true,
+            message: "Profession '${p.name}' is a gathering profession; it is leveled by gathering, not by crafting recipes.",
+            profession: p.name.clone(),
+            ruleset: display_ruleset,
+            faction: display_faction,
+            character_level: level,
+            gathering: true,
+            credit: UMBRAL_CREDIT.clone(),
+        })
+    }
+    if from < 1 || from >= MAX_SKILL {
+        return plan_error("--from-skill must be between 1 and 299", p.name, display_ruleset, display_faction, level)
+    }
+    if to != 0 {
+        if to <= from || to > MAX_SKILL {
+            return plan_error("--to-skill must be greater than --from-skill and at most 300", p.name, display_ruleset, display_faction, level)
+        }
+    }
+    let prices: Map<str, i64> = price_map_for(snapshot, ruleset_text, faction_text)
+    let computed: Option<ProfessionPlan> = try {
+        .Some(profession_plan_from(p.recipes.view_of(), prices, p.slug, level, from, to)?)
+    } catch {
+        std.Overflow { .. } => .None,
+    }
+    let .Some(plan) = computed else {
+        return plan_error("cost calculation overflowed", p.name, display_ruleset, display_faction, level)
+    }
+    let primary_ranks: Vec<RankStep> = plan.ranks
+    let primary_steps: Vec<PlanStep> = plan.steps
+    let start_skill: i64 = plan.start_skill
+    let max_skill: i64 = plan.max_skill
+    let covered: i64 = plan.covered
+    let required_level: i64 = plan.required_character_level
+    let trainer_total: i64 = plan.trainer_total
+    let recipe_total: i64 = plan.recipe_total
+    let total: i64 = plan.total
+    let reuse_total: i64 = plan.reuse_total
+    let ranks: Vec<RankRow> = []
+    for r in primary_ranks {
+        ranks.push(RankRow {
+            rank: r.rank.clone(),
+            at_skill: r.at_skill,
+            character_level: r.character_level,
+            cost: r.cost,
+            cost_text: format_currency(r.cost),
+            source: r.source.clone(),
+        })
+    }
+    let steps: Vec<StepRow> = []
+    for s in primary_steps {
+        let materials: Vec<MaterialRow> = []
+        for m in s.materials.view_of() {
+            materials.push(MaterialRow { name: m.name.clone(), item_id: m.item_id, quantity: m.quantity })
+        }
+        steps.push(StepRow {
+            recipe: s.recipe.clone(),
+            item_id: s.item_id,
+            product_quantity: s.product_quantity,
+            needs_recipe_item: s.needs_recipe_item,
+            materials,
+            from_skill: s.from_skill,
+            to_skill: s.to_skill,
+            crafts: s.crafts,
+            crafts_text: format_crafts(s.crafts),
+            craft_cost: s.craft_cost,
+            craft_cost_text: format_currency(s.craft_cost),
+            recipe_cost: s.recipe_cost,
+            recipe_cost_text: format_currency(s.recipe_cost),
+            total: s.total,
+            total_text: format_currency(s.total),
+            reuse_savings: s.reuse_savings,
+            reuse_savings_text: format_currency(s.reuse_savings),
+        })
+    }
+    std.json.encode(PlanResponse {
+        ok: true,
+        profession: p.name.clone(),
+        ruleset: display_ruleset,
+        faction: display_faction,
+        character_level: level,
+        start_skill,
+        max_skill,
+        covered,
+        required_character_level: required_level,
+        trainer_total,
+        trainer_total_text: format_currency(trainer_total),
+        recipe_total,
+        recipe_total_text: format_currency(recipe_total),
+        total,
+        total_text: format_currency(total),
+        reuse_total,
+        reuse_total_text: format_currency(reuse_total),
+        ranks,
+        steps,
+        credit: UMBRAL_CREDIT.clone(),
+    })
+}
+
+/// Parse a snapshot JSON buffer into a boxed catalog handle (0 on invalid JSON).
+@export("wpc_load")
+pub fn wpc_load(data: [u8]) -> u64 {
+    let snapshot: Snapshot = try {
+        std.json.decode_bytes<Snapshot>(data)?
+    } catch {
+        std.json.Bad { .. } => return 0,
+    }
+    match std.hot.try_box_new<Snapshot>(move snapshot) {
+        .Ok(handle) => handle,
+        .Err(_) => 0,
+    }
+}
+
+/// Release a catalog handle; returns 1 when dropped.
+@export("wpc_free")
+pub fn wpc_free(handle: u64) -> u32 {
+    if std.hot.try_box_drop<Snapshot>(handle) { 1u32 } else { 0u32 }
+}
+
+/// Compute the `--list` table as JSON into `out` for a skill range; returns written bytes or `-needed`.
+@export("wpc_list")
+pub fn wpc_list(handle: u64, ruleset: [u8], faction: [u8], character_level: i32, from_skill: i32, to_skill: i32, mut out: [u8]) -> i32 {
+    let .Some(snapshot) = std.hot.try_box_take<Snapshot>(handle) else {
+        let text: str = std.json.encode(ListResponse { ok: false, error: "invalid catalog handle" })
+        return write_json(text, mut out)
+    }
+    let text: str = list_json(snapshot, ruleset, faction, character_level, from_skill, to_skill)
+    let _ = std.hot.try_box_put<Snapshot>(handle, move snapshot)
+    write_json(text, mut out)
+}
+
+/// Compute one profession's `--plan` as JSON into `out`; returns written bytes or `-needed`.
+@export("wpc_plan")
+pub fn wpc_plan(handle: u64, ruleset: [u8], faction: [u8], profession: [u8], character_level: i32, from_skill: i32, to_skill: i32, mut out: [u8]) -> i32 {
+    let .Some(snapshot) = std.hot.try_box_take<Snapshot>(handle) else {
+        let text: str = std.json.encode(PlanResponse { ok: false, error: "invalid catalog handle" })
+        return write_json(text, mut out)
+    }
+    let text: str = plan_json(snapshot, ruleset, faction, profession, character_level, from_skill, to_skill)
+    let _ = std.hot.try_box_put<Snapshot>(handle, move snapshot)
+    write_json(text, mut out)
+}
+
+/// Resolve the Umbral Market set letter for a ruleset from `/houses` JSON.
+@export("wpc_resolve_set")
+pub fn wpc_resolve_set(houses_json: [u8], ruleset: [u8], mut out: [u8]) -> i32 {
+    let houses_text: str = std.text.from_utf8_lossy(houses_json)
+    let ruleset_text: str = std.text.from_utf8_lossy(ruleset)
+    let houses: Result<HousesDoc, str> = try {
+        .Ok(std.json.decode<HousesDoc>(houses_text)?)
+    } catch {
+        std.json.Bad { at, .. } => .Err("houses response is not valid JSON (byte ${at})"),
+    }
+    let doc: HousesDoc = match houses {
+        .Ok(d) => d,
+        .Err(message) => {
+            let text: str = std.json.encode(SetResponse { ok: false, error: message })
+            return write_json(text, mut out)
+        },
+    }
+    let found: Option<HouseSet> = resolve_set(doc, ruleset_text)
+    match found {
+        .Some(house_set) => {
+            let text: str = std.json.encode(SetResponse {
+                ok: true,
+                set: house_set.set.clone(),
+                label: house_set.label.clone(),
+                empty: house_set.empty,
+            })
+            write_json(text, mut out)
+        },
+        .None => {
+            let want: str = canonical_ruleset(ruleset_text)
+            let text: str = std.json.encode(SetResponse {
+                ok: false,
+                error: "Umbral Market has no '${want}' ruleset",
+            })
+            write_json(text, mut out)
+        },
+    }
+}
+
+/// Merge fetched `/items` JSON into the boxed snapshot as the selected market's prices.
+@export("wpc_apply_prices")
+pub fn wpc_apply_prices(handle: u64, ruleset: [u8], faction: [u8], items_json: [u8], now: [u8], mut out: [u8]) -> i32 {
+    let ruleset_text: str = std.text.from_utf8_lossy(ruleset)
+    let faction_text: str = std.text.from_utf8_lossy(faction)
+    let items_text: str = std.text.from_utf8_lossy(items_json)
+    let now_text: str = std.text.from_utf8_lossy(now)
+    let .Some(snapshot) = std.hot.try_box_take<Snapshot>(handle) else {
+        let text: str = std.json.encode(SyncResponse { ok: false, error: "invalid catalog handle" })
+        return write_json(text, mut out)
+    }
+    let parsed: Result<ItemsSnapshot, str> = try {
+        .Ok(parse_items_document(items_text)?)
+    } catch {
+        std.json.Bad { at, .. } => .Err("items response is not valid JSON (byte ${at})"),
+        InvalidInput { message } => .Err(message),
+    }
+    let items: ItemsSnapshot = match parsed {
+        .Ok(v) => v,
+        .Err(message) => {
+            let _ = std.hot.try_box_put<Snapshot>(handle, move snapshot)
+            let text: str = std.json.encode(SyncResponse { ok: false, error: message })
+            return write_json(text, mut out)
+        },
+    }
+    let applied: Result<u64, str> = try {
+        .Ok(sync_umbral_prices(mut snapshot, items, ruleset_text, faction_text, now_text)?)
+    } catch {
+        InvalidInput { message } => .Err(message),
+    }
+    snapshot.generated_at = now_text.clone()
+    let _ = std.hot.try_box_put<Snapshot>(handle, move snapshot)
+    match applied {
+        .Ok(updated) => {
+            let text: str = std.json.encode(SyncResponse { ok: true, updated })
+            write_json(text, mut out)
+        },
+        .Err(message) => {
+            let text: str = std.json.encode(SyncResponse { ok: false, error: message })
+            write_json(text, mut out)
+        },
+    }
+}
+
+/// Merge fetched `/recipes` + `/items` JSON into the boxed snapshot catalog.
+@export("wpc_apply_catalog")
+pub fn wpc_apply_catalog(handle: u64, recipes_json: [u8], items_json: [u8], now: [u8], mut out: [u8]) -> i32 {
+    let recipes_text: str = std.text.from_utf8_lossy(recipes_json)
+    let items_text: str = std.text.from_utf8_lossy(items_json)
+    let now_text: str = std.text.from_utf8_lossy(now)
+    let .Some(snapshot) = std.hot.try_box_take<Snapshot>(handle) else {
+        let text: str = std.json.encode(SyncResponse { ok: false, error: "invalid catalog handle" })
+        return write_json(text, mut out)
+    }
+    let parsed_recipes: Result<RecipeDoc, str> = try {
+        .Ok(std.json.decode<RecipeDoc>(recipes_text)?)
+    } catch {
+        std.json.Bad { at, .. } => .Err("recipes response is not valid JSON (byte ${at})"),
+    }
+    let doc: RecipeDoc = match parsed_recipes {
+        .Ok(d) => d,
+        .Err(message) => {
+            let _ = std.hot.try_box_put<Snapshot>(handle, move snapshot)
+            let text: str = std.json.encode(SyncResponse { ok: false, error: message })
+            return write_json(text, mut out)
+        },
+    }
+    let parsed_items: Result<ItemsSnapshot, str> = try {
+        .Ok(parse_items_document(items_text)?)
+    } catch {
+        std.json.Bad { at, .. } => .Err("items response is not valid JSON (byte ${at})"),
+        InvalidInput { message } => .Err(message),
+    }
+    let items: ItemsSnapshot = match parsed_items {
+        .Ok(v) => v,
+        .Err(message) => {
+            let _ = std.hot.try_box_put<Snapshot>(handle, move snapshot)
+            let text: str = std.json.encode(SyncResponse { ok: false, error: message })
+            return write_json(text, mut out)
+        },
+    }
+    let updated: u64 = sync_umbral_catalog(mut snapshot, doc, items)
+    snapshot.catalog_updated_at = now_text.clone()
+    snapshot.generated_at = now_text.clone()
+    let _ = std.hot.try_box_put<Snapshot>(handle, move snapshot)
+    let text: str = std.json.encode(SyncResponse { ok: true, updated })
+    write_json(text, mut out)
+}
+
+/// Serialize the boxed snapshot so the page can cache or download it.
+@export("wpc_snapshot")
+pub fn wpc_snapshot(handle: u64, mut out: [u8]) -> i32 {
+    let .Some(snapshot) = std.hot.try_box_take<Snapshot>(handle) else {
+        let text: str = std.json.encode(SyncResponse { ok: false, error: "invalid catalog handle" })
+        return write_json(text, mut out)
+    }
+    let text: str = std.json.encode(snapshot)
+    let _ = std.hot.try_box_put<Snapshot>(handle, move snapshot)
+    write_json(text, mut out)
+}
+
+/// Keep-alive anchor for the `@export` set (a cdylib rooted at a function keeps only what it calls).
+@export("wpc_root")
+pub fn wasm_root(flag: u32) -> u32 {
+    if flag == 0x5750_4331u32 {
+        let empty: [u8; 1] = [0u8]
+        let scratch: [u8; 512] = [0u8; 512]
+        let handle: u64 = wpc_load(empty)
+        let _ = wpc_list(handle, empty, empty, 60i32, 1i32, 0i32, mut scratch)
+        let _ = wpc_plan(handle, empty, empty, empty, 60i32, 1i32, 0i32, mut scratch)
+        let _ = wpc_resolve_set(empty, empty, mut scratch)
+        let _ = wpc_apply_prices(handle, empty, empty, empty, empty, mut scratch)
+        let _ = wpc_apply_catalog(handle, empty, empty, empty, mut scratch)
+        let _ = wpc_snapshot(handle, mut scratch)
+        let _ = wpc_free(handle)
+    }
+    flag
+}

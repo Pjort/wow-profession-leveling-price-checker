@@ -1,0 +1,829 @@
+namespace wow_price_checker
+
+/// Three professions covering `all` and faction-specific professions plus two rulesets.
+priv fn sample_seed() -> Seed {
+    Seed {
+        professions: [
+            SeedProfession {
+                name: "Alchemy",
+                ruleset: "rp",
+                faction: "all",
+                skills: [
+                    SeedSkill {
+                        name: "Apprentice",
+                        training_cost: 100,
+                        pattern: .Some(SeedPattern {
+                            name: "Minor Healing Potion",
+                            description: "Craft a potion",
+                            cost: 5,
+                            materials: [
+                                SeedMaterial { name: "Peacebloom", quantity: 2 },
+                                SeedMaterial { name: "Silverleaf", quantity: 1 },
+                            ],
+                        }),
+                    },
+                    SeedSkill { name: "Journeyman", training_cost: 500 },
+                ],
+            },
+            SeedProfession {
+                name: "Blacksmithing",
+                ruleset: "rp",
+                faction: "alliance",
+                skills: [
+                    SeedSkill {
+                        name: "Apprentice",
+                        training_cost: 200,
+                        pattern: .Some(SeedPattern {
+                            name: "Rough Sharpening Stone",
+                            cost: 10,
+                            materials: [SeedMaterial { name: "Rough Stone", quantity: 1 }],
+                        }),
+                    },
+                ],
+            },
+            SeedProfession {
+                name: "Engineering",
+                ruleset: "pvp",
+                faction: "all",
+                skills: [SeedSkill { name: "Apprentice", training_cost: 150 }],
+            },
+        ],
+    }
+}
+
+priv fn sample_prices() -> Vec<AhPrice> {
+    [
+        AhPrice { name: "Peacebloom", price: 10, updated_at: "2026-12-29T00:00:00Z" },
+        AhPrice { name: "Silverleaf", price: 15, updated_at: "2026-12-29T00:00:00Z" },
+        AhPrice { name: "Rough Stone", price: 7 },
+    ]
+}
+
+priv fn listing_for(snapshot: Snapshot, ruleset: str, faction: str, level: i64) -> Vec<ProfessionCost> fails { std.Overflow } {
+    let prices: Map<str, i64> = price_map_for(snapshot, ruleset, faction)
+    profession_costs_from(snapshot.professions.view_of(), prices, ruleset, faction, level, 1, 0)?
+}
+
+priv fn cheapest_in(snapshot: Snapshot, name: str, ruleset: str, faction: str, level: i64) -> Option<i64> fails { std.Overflow } {
+    let idx_opt: Option<u64> = snapshot_profession_index(snapshot, name, ruleset, faction)
+    let .Some(idx) = idx_opt else { return .None }
+    let prof_opt: Option<ProfessionData> = snapshot.professions.get_cloned(idx)
+    let .Some(prof) = prof_opt else { return .None }
+    let prices: Map<str, i64> = price_map_for(snapshot, ruleset, faction)
+    if prof.skills.len() > 0 {
+        return .Some(profession_cost_from(prof.skills.view_of(), prices)?)
+    }
+    if profession_is_gathering(prof.slug) { return .None }
+    let plan: ProfessionPlan = profession_plan_from(prof.recipes.view_of(), prices, prof.slug, level, 1, 0)?
+    if plan.covered == 0 { .None } else { .Some(plan.total) }
+}
+
+priv fn item_map(items: [(i64, str, i64)]) -> ItemsSnapshot {
+    let map: Map<i64, ItemPrice> = Map.new<i64, ItemPrice>()
+    for (id, name, price) in items {
+        let owned_name: str = name.clone()
+        map.insert(id, ItemPrice { id, name: owned_name, price: .Some(price), plain: true })
+    }
+    ItemsSnapshot { items: map }
+}
+
+priv fn recipe_doc() -> RecipeDoc {
+    let profs: Map<str, str> = std.Map.new<str, str>()
+    profs.insert("alchemy", "Alchemy")
+    profs.insert("skinning", "Skinning")
+    RecipeDoc {
+        professions: profs,
+        recipes: [
+            RecipeRecord {
+                name: "Cheap Potion",
+                profession: "alchemy",
+                qty: .Some(1),
+                reagents: [[1i64, 2i64],],
+                yellow: .Some(30),
+                grey: .Some(60),
+            },
+            RecipeRecord {
+                name: "Better Potion",
+                profession: "alchemy",
+                qty: .Some(1),
+                reagents: [[2i64, 1i64],],
+                skill: .Some(50),
+                yellow: .Some(60),
+                grey: .Some(100),
+            },
+            RecipeRecord {
+                name: "Skinning Sample",
+                profession: "skinning",
+                qty: .Some(1),
+                reagents: [[1i64, 1i64],],
+                yellow: .Some(1),
+                grey: .Some(50),
+            },
+        ],
+    }
+}
+
+test "store JSON loads missing as empty and round-trips through save/load" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let missing: Snapshot = load_store("/missing.json")?
+        assert missing.professions.len() == 0 && missing.markets.len() == 0
+        let saved: Snapshot = Snapshot {
+            generated_at: "2026-12-30T00:00:00Z",
+            catalog_updated_at: "2026-12-29T00:00:00Z",
+            professions: [],
+            markets: [MarketSnapshot {
+                ruleset: "rp",
+                faction: "alliance",
+                updated_at: "2026-12-29T00:00:00Z",
+                prices: [NamedPrice { name: "Peacebloom", price: 10 }],
+            }],
+        }
+        save_store("/store.json", saved)?
+        let loaded: Snapshot = load_store("/store.json")?
+        assert loaded.generated_at == "2026-12-30T00:00:00Z"
+        assert loaded.markets.len() == 1
+        assert loaded.markets[0].prices.len() == 1 && loaded.markets[0].prices[0].price == 10
+    }
+}
+
+test "seed import fills snapshot and re-import upserts skills in place" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let snapshot: Snapshot = Snapshot {}
+        assert import_seed(mut snapshot, sample_seed())? == 3
+        assert snapshot.professions.len() == 3
+        let stats: CacheStats = load_stats(snapshot, "rp", "alliance")
+        assert stats.professions == 2 && stats.total_professions == 3
+        assert stats.skills == 3 && stats.patterns == 2 && stats.materials == 3
+        assert stats.ah_prices == 0 && stats.training_total == 800
+
+        let updated: Seed = Seed {
+            professions: [
+                SeedProfession {
+                    name: "Alchemy",
+                    skills: [
+                        SeedSkill {
+                            name: "Apprentice",
+                            training_cost: 120,
+                            pattern: .Some(SeedPattern {
+                                name: "Minor Healing Potion",
+                                cost: 8,
+                                materials: [
+                                    SeedMaterial { name: "Peacebloom", quantity: 3 },
+                                    SeedMaterial { name: "Swiftthistle", quantity: 1 },
+                                ],
+                            }),
+                        },
+                    ],
+                },
+            ],
+        }
+        let snap: Snapshot = snapshot
+        assert import_seed(mut snap, updated)? == 1
+        assert snap.professions.len() == 3
+        let stats_after: CacheStats = load_stats(snap, "rp", "alliance")
+        // Omitted skills are kept; the listed skill is updated in place.
+        assert stats_after.skills == 3 && stats_after.training_total == 820
+        let alchemy: Option<ProfessionData> = snap.professions.get_cloned(0)
+        let .Some(prof) = alchemy else { return }
+        assert prof.name == "Alchemy" && prof.skills.len() == 2
+        assert prof.skills[0].name == "Apprentice" && prof.skills[0].training_cost == 120
+        assert prof.skills[1].name == "Journeyman" && prof.skills[1].training_cost == 500
+        let skill_pattern: Option<SeedPatternEntry> = prof.skills[0].pattern
+        let .Some(pattern) = skill_pattern else { return }
+        assert pattern.cost == 8 && pattern.materials.len() == 2
+        assert pattern.materials[0].name == "Peacebloom" && pattern.materials[0].quantity == 3
+        assert pattern.materials[1].name == "Swiftthistle" && pattern.materials[1].quantity == 1
+    }
+}
+
+test "seed defaults fill omitted optional fields" {
+    let seed: Seed = std.json.decode<Seed>(
+        r#"{"professions":[{"name":"Mining","skills":[{"name":"Smelt Copper"}]}]}"#,
+    )?
+    assert seed.professions.len() == 1
+    assert seed.professions[0].name == "Mining"
+    assert seed.professions[0].ruleset == "rp"
+    assert seed.professions[0].faction == "all"
+    assert seed.professions[0].skills.len() == 1
+    assert seed.professions[0].skills[0].name == "Smelt Copper"
+    assert seed.professions[0].skills[0].training_cost == 0
+    assert seed.professions[0].skills[0].pattern is .None
+}
+
+test "invalid seed and price rows fail without mutating the snapshot" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let snapshot: Snapshot = Snapshot {}
+        let bad: Seed = Seed {
+            professions: [
+                SeedProfession { name: "Valid" },
+                SeedProfession {
+                    name: "Bad",
+                    skills: [SeedSkill { name: "Step", training_cost: -1 }],
+                },
+            ],
+        }
+        let seeded: Result<u64, str> = try {
+            .Ok(import_seed(mut snapshot, bad)?)
+        } catch {
+            InvalidInput { .. } => .Err("invalid"),
+        }
+        assert seeded is .Err("invalid")
+        assert snapshot.professions.len() == 0
+
+        let good: Vec<AhPrice> = [AhPrice { name: "Peacebloom", price: 10 }]
+        assert upsert_ah_prices(mut snapshot, good.view_of(), "rp", "alliance", "t0")? == 1
+
+        let bad_prices: Vec<AhPrice> = [
+            AhPrice { name: "Peacebloom", price: 99 },
+            AhPrice { name: "Silverleaf", price: -5 },
+        ]
+        let stored: Result<u64, str> = try {
+            .Ok(upsert_ah_prices(mut snapshot, bad_prices.view_of(), "rp", "alliance", "t0")?)
+        } catch {
+            InvalidInput { .. } => .Err("invalid"),
+        }
+        assert stored is .Err("invalid")
+        let prices: Map<str, i64> = price_map_for(snapshot, "rp", "alliance")
+        assert prices.len() == 1 && prices.lookup("Peacebloom") == .Some(10)
+    }
+}
+
+test "cost uses the cheapest priced pattern and requires every material to have a price" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let snapshot: Snapshot = Snapshot {}
+        assert import_seed(mut snapshot, sample_seed())? == 3
+
+        let listing: Vec<ProfessionCost> = listing_for(snapshot, "rp", "alliance", 60)?
+        assert listing.len() == 2
+        assert listing[0].name == "Alchemy" && listing[0].cheapest == .Some(600)
+        assert listing[1].name == "Blacksmithing" && listing[1].cheapest == .Some(200)
+        assert (cheapest_in(snapshot, "Alchemy", "rp", "alliance", 60)?) == .Some(600)
+
+        // One missing material keeps the pattern unavailable.
+        let partial: Vec<AhPrice> = [AhPrice { name: "Peacebloom", price: 10 }]
+        assert upsert_ah_prices(mut snapshot, partial.view_of(), "rp", "alliance", "1970-01-01T00:00:00Z")? == 1
+        assert (cheapest_in(snapshot, "Alchemy", "rp", "alliance", 60)?) == .Some(600)
+
+        // All materials priced: 5 + 2*10 + 15 = 40, plus 500 training = 540.
+        let rest: Vec<AhPrice> = [
+            AhPrice { name: "Silverleaf", price: 15 },
+            AhPrice { name: "Rough Stone", price: 7 },
+        ]
+        assert upsert_ah_prices(mut snapshot, rest.view_of(), "rp", "alliance", "1970-01-01T00:00:00Z")? == 2
+        assert (cheapest_in(snapshot, "Alchemy", "rp", "alliance", 60)?) == .Some(540)
+        assert (cheapest_in(snapshot, "Blacksmithing", "rp", "alliance", 60)?) == .Some(17)
+
+        // A missing updated_at is stamped from the supplied clock time.
+        let market_idx: Option<u64> = market_index(snapshot, "rp", "alliance")
+        let .Some(mi) = market_idx else { return }
+        let market: Option<MarketSnapshot> = snapshot.markets.get_cloned(mi)
+        let .Some(m) = market else { return }
+        assert m.updated_at == "1970-01-01T00:00:00Z"
+
+        // Expensive materials make training (100) cheaper for the first skill.
+        let expensive: Vec<AhPrice> = [AhPrice { name: "Peacebloom", price: 100 }]
+        assert upsert_ah_prices(mut snapshot, expensive.view_of(), "rp", "alliance", "1970-01-01T00:00:00Z")? == 1
+        assert (cheapest_in(snapshot, "Alchemy", "rp", "alliance", 60)?) == .Some(600)
+    }
+}
+
+test "ruleset and faction filters select the right professions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let snapshot: Snapshot = Snapshot {}
+        assert import_seed(mut snapshot, sample_seed())? == 3
+        let prices: Vec<AhPrice> = sample_prices()
+        assert upsert_ah_prices(mut snapshot, prices.view_of(), "rp", "alliance", "t0")? == 3
+
+        let rp_alliance: Vec<ProfessionCost> = listing_for(snapshot, "rp", "alliance", 60)?
+        assert rp_alliance.len() == 2
+        assert rp_alliance[0].name == "Alchemy" && rp_alliance[0].cheapest == .Some(540)
+        assert rp_alliance[1].name == "Blacksmithing" && rp_alliance[1].cheapest == .Some(17)
+
+        let rp_horde: Vec<ProfessionCost> = listing_for(snapshot, "rp", "horde", 60)?
+        assert rp_horde.len() == 1 && rp_horde[0].name == "Alchemy"
+
+        let pvp_alliance: Vec<ProfessionCost> = listing_for(snapshot, "pvp", "alliance", 60)?
+        assert pvp_alliance.len() == 1 && pvp_alliance[0].name == "Engineering"
+        assert pvp_alliance[0].cheapest == .Some(150)
+
+        let all_alliance: Vec<ProfessionCost> = listing_for(snapshot, "all", "alliance", 60)?
+        assert all_alliance.len() == 3
+        let all_all: Vec<ProfessionCost> = listing_for(snapshot, "all", "all", 60)?
+        assert all_all.len() == 3
+
+        assert (cheapest_in(snapshot, "Engineering", "rp", "alliance", 60)?) is .None
+        assert (cheapest_in(snapshot, "Alchemy", "pvp", "alliance", 60)?) is .None
+        assert (cheapest_in(snapshot, "Engineering", "PVP", "Alliance", 60)?) == .Some(150)
+    }
+}
+
+test "AH price JSON parsing fills defaults and rejects malformed input" {
+    let prices: Vec<AhPrice> = parse_ah_prices(
+        r#"[{"name":"Peacebloom","price":10},{"name":"Silverleaf","price":15,"updated_at":"t"}]"#,
+    )?
+    assert prices.len() == 2
+    assert prices[0].name == "Peacebloom" && prices[0].price == 10 && prices[0].updated_at == ""
+    assert prices[1].name == "Silverleaf" && prices[1].price == 15 && prices[1].updated_at == "t"
+
+    let bad: Result<Vec<AhPrice>, std.json.Bad> = try {
+        .Ok(parse_ah_prices("not json")?)
+    } catch {
+        e => .Err(e),
+    }
+    assert bad.is_err()
+}
+
+test "HTTP fetch decodes a price array and turns non-2xx statuses into errors" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/prices.json",
+            200,
+            r#"[{"name":"Peacebloom","price":10,"updated_at":"t"}]"#,
+        )
+        http.ClientStubCtrl.on_get("/missing", 404, "not found")
+
+        let fetched: Vec<AhPrice> = fetch_ah_prices("https://example.test/prices.json")?
+        assert fetched.len() == 1
+        assert fetched[0].name == "Peacebloom"
+        assert fetched[0].price == 10
+        assert fetched[0].updated_at == "t"
+
+        let failed: Result<Vec<AhPrice>, http.ClientError> = try {
+            .Ok(fetch_ah_prices("https://example.test/missing")?)
+        } catch {
+            e => .Err(e),
+        }
+        assert failed.is_err()
+    }
+}
+
+test "listing formatter aligns columns and handles empty input" {
+    let rows: Vec<ProfessionCost> = [
+        ProfessionCost { name: "Alchemy", ruleset: "rp", faction: "all", cheapest: .Some(540), note: "" },
+        ProfessionCost { name: "Blacksmithing", ruleset: "rp", faction: "alliance", cheapest: .Some(17), note: "" },
+    ]
+    let text: str = format_listing(rows.view_of())
+    let lines: Vec<str> = text.lines()
+    assert lines.len() == 3
+    assert lines[0].starts_with("Profession")
+    assert lines[0].contains("Ruleset") && lines[0].contains("Faction") && lines[0].contains("Cheapest")
+    assert lines[1].starts_with("Alchemy") && lines[1].ends_with("5s 40c")
+    assert lines[2].starts_with("Blacksmithing") && lines[2].ends_with("17c")
+    assert format_listing([]) == "No professions match the selected ruleset/faction.\n"
+}
+
+test "currency formats as gold/silver/copper and never credits" {
+    assert format_currency(0) == "0c"
+    assert format_currency(17) == "17c"
+    assert format_currency(540) == "5s 40c"
+    assert format_currency(12345) == "1g 23s 45c"
+    assert format_currency(55510) == "5g 55s 10c"
+}
+
+test "profession ranks, fees and character-level caps match WoW Classic" {
+    let alchemy: Vec<RankStep> = profession_ranks("alchemy")
+    assert alchemy.len() == 4
+    assert alchemy[0].rank == "Apprentice" && alchemy[0].character_level == 5 && alchemy[0].cost == 10
+    assert alchemy[1].rank == "Journeyman" && alchemy[1].at_skill == 50 && alchemy[1].cost == 500
+    assert alchemy[2].rank == "Expert" && alchemy[2].at_skill == 125 && alchemy[2].cost == 5000
+    assert alchemy[3].rank == "Artisan" && alchemy[3].at_skill == 200 && alchemy[3].cost == 50000
+    assert max_skill_for_level("alchemy", 4) == 0
+    assert max_skill_for_level("alchemy", 5) == 75
+    assert max_skill_for_level("alchemy", 10) == 150
+    assert max_skill_for_level("alchemy", 20) == 225
+    assert max_skill_for_level("alchemy", 35) == 300
+    assert max_skill_for_level("alchemy", 60) == 300
+
+    let cooking: Vec<RankStep> = profession_ranks("cooking")
+    assert cooking.len() == 4
+    assert cooking[0].cost == 100 && cooking[1].cost == 500
+    assert cooking[2].source == "book" && cooking[2].cost == 10000
+    assert cooking[3].source == "quest" && cooking[3].at_skill == 225 && cooking[3].cost == 0
+    assert profession_is_secondary("cooking") && !profession_is_secondary("alchemy")
+    assert profession_is_gathering("skinning") && profession_is_gathering("fishing")
+    assert !profession_is_gathering("mining") && !profession_is_gathering("alchemy")
+}
+
+test "real recipe sync builds plans with trainer fees and gathering is not costed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let snapshot: Snapshot = Snapshot {}
+        let items: ItemsSnapshot = item_map([(1i64, "Herb", 10i64), (2i64, "Stone", 5i64)])
+        assert sync_umbral_catalog(mut snapshot, recipe_doc(), items) == 3
+        assert sync_umbral_prices(mut snapshot, items, "rp", "alliance", "t0")? == 2
+
+        let listing: Vec<ProfessionCost> = listing_for(snapshot, "rp", "alliance", 60)?
+        assert listing.len() == 2
+        assert listing[0].name == "Alchemy"
+        // Expected crafts including yellow/green failures: 1..49 cheap, 50..99 better.
+        assert listing[0].cheapest == .Some(57636)
+        assert listing[0].note == "partial"
+        assert listing[1].name == "Skinning"
+        assert listing[1].cheapest is .None
+        assert listing[1].note == "gathering (not costed)"
+
+        let found_idx: Option<u64> = snapshot_profession_index(snapshot, "Alchemy", "rp", "alliance")
+        let .Some(idx) = found_idx else { return }
+        let prof_opt: Option<ProfessionData> = snapshot.professions.get_cloned(idx)
+        let .Some(prof) = prof_opt else { return }
+        let prices: Map<str, i64> = price_map_for(snapshot, "rp", "alliance")
+        let plan: ProfessionPlan = profession_plan_from(prof.recipes.view_of(), prices, prof.slug, 60, 1, 0)?
+        assert plan.trainer_total == 55510
+        assert plan.recipe_total == 2126
+        assert plan.total == 57636
+        assert plan.covered == 99 && plan.max_skill == 300
+        assert plan.required_character_level == 35
+        assert plan.ranks.len() == 4
+        assert plan.steps.len() == 2
+        assert plan.steps[0].recipe == "Cheap Potion" && plan.steps[0].from_skill == 1 && plan.steps[0].to_skill == 50
+        assert format_crafts(plan.steps[0].crafts) == "61" && plan.steps[0].total == 1220
+        assert plan.steps[1].recipe == "Better Potion" && plan.steps[1].from_skill == 50 && plan.steps[1].to_skill == 100
+        assert format_crafts(plan.steps[1].crafts) == "181.1" && plan.steps[1].total == 906
+
+        // Character level 10 caps at Journeyman (150) and only pays two rank fees.
+        let low_plan: ProfessionPlan = profession_plan_from(prof.recipes.view_of(), prices, prof.slug, 10, 1, 0)?
+        assert low_plan.max_skill == 150 && low_plan.trainer_total == 510
+        assert low_plan.required_character_level == 10
+        assert low_plan.ranks.len() == 2
+        // Character level 4 cannot learn the profession.
+        let too_low: ProfessionPlan = profession_plan_from(prof.recipes.view_of(), prices, prof.slug, 4, 1, 0)?
+        assert too_low.max_skill == 0 && too_low.total == 0 && too_low.ranks.len() == 0
+        assert too_low.required_character_level == 0
+
+        // Partial range: 20 -> 60 stays inside Apprentice cap, so no rank fee.
+        let range_plan: ProfessionPlan = profession_plan_from(prof.recipes.view_of(), prices, prof.slug, 60, 20, 60)?
+        assert range_plan.start_skill == 20 && range_plan.max_skill == 60
+        assert range_plan.required_character_level == 5
+        assert range_plan.covered == 40 && range_plan.trainer_total == 0 && range_plan.ranks.len() == 0
+        assert range_plan.steps.len() == 2
+        assert range_plan.steps[0].from_skill == 20 && range_plan.steps[0].to_skill == 50
+        assert range_plan.steps[1].from_skill == 50 && range_plan.steps[1].to_skill == 60
+        assert format_crafts(range_plan.steps[1].crafts) == "10"
+
+        // Range crossing into Expert territory requires character level 20.
+        let expert_range: ProfessionPlan = profession_plan_from(prof.recipes.view_of(), prices, prof.slug, 60, 150, 225)?
+        assert expert_range.required_character_level == 20
+        assert expert_range.ranks.len() == 1 && expert_range.ranks[0].rank == "Expert"
+
+        // Prices are isolated per ruleset/faction market.
+        let pvp_prices: Map<str, i64> = price_map_for(snapshot, "pvp", "horde")
+        assert pvp_prices.len() == 0
+    }
+}
+
+test "catalog sync replaces a profession's recipes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let snapshot: Snapshot = Snapshot {}
+        let items: ItemsSnapshot = item_map([(1i64, "Herb", 10i64), (2i64, "Stone", 5i64)])
+        assert sync_umbral_catalog(mut snapshot, recipe_doc(), items) == 3
+        let profs: Map<str, str> = std.Map.new<str, str>()
+        profs.insert("alchemy", "Alchemy")
+        let smaller: RecipeDoc = RecipeDoc {
+            professions: profs,
+            recipes: [RecipeRecord {
+                name: "Only Potion",
+                profession: "alchemy",
+                qty: .Some(1),
+                reagents: [[1i64, 1i64],],
+                yellow: .Some(30),
+                grey: .Some(60),
+            }],
+        }
+        assert sync_umbral_catalog(mut snapshot, smaller, items) == 1
+        let idx_opt: Option<u64> = snapshot_profession_index(snapshot, "Alchemy", "rp", "alliance")
+        let .Some(idx) = idx_opt else { return }
+        let prof_opt: Option<ProfessionData> = snapshot.professions.get_cloned(idx)
+        let .Some(prof) = prof_opt else { return }
+        assert prof.recipes.len() == 1 && prof.recipes[0].name == "Only Potion"
+    }
+}
+
+test "cache freshness checks use hourly prices and daily catalogs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let snapshot: Snapshot = Snapshot {}
+        let items: ItemsSnapshot = item_map([(1i64, "Herb", 10i64)])
+        let _ = sync_umbral_catalog(mut snapshot, recipe_doc(), items)
+        let t0: std.time.Timestamp = std.time.parse_rfc3339("2026-12-29T00:00:00Z")?
+        let t_30m: std.time.Timestamp = std.time.add(t0, std.time.seconds(1800))?
+        let t_2h: std.time.Timestamp = std.time.add(t0, std.time.seconds(7200))?
+        let t_25h: std.time.Timestamp = std.time.add(t0, std.time.seconds(25 * 3600))?
+
+        // Catalog meta missing = stale; once stamped it lasts 24h.
+        assert !catalog_is_fresh(snapshot, t0)
+        snapshot.catalog_updated_at = "2026-12-29T00:00:00Z"
+        assert catalog_is_fresh(snapshot, t0)
+        assert catalog_is_fresh(snapshot, t_2h)
+        assert !catalog_is_fresh(snapshot, t_25h)
+
+        // Prices last 1h per ruleset/faction market.
+        assert sync_umbral_prices(mut snapshot, items, "rp", "alliance", "2026-12-29T00:00:00Z")? == 1
+        assert prices_are_fresh(snapshot, "rp", "alliance", t_30m)
+        assert !prices_are_fresh(snapshot, "rp", "alliance", t_2h)
+        assert !prices_are_fresh(snapshot, "pvp", "alliance", t0)
+    }
+}
+
+test "recipe parser handles null qty and items parser collapses variants" {
+    let doc: RecipeDoc = parse_recipes_document(
+        r#"{"professions":{"cooking":"Cooking"},"recipes":[{"name":"Basic Campfire","profession":"cooking","product":null,"qty":null,"reagents":[[4470,1]],"taught_by":[],"recipe":8676,"spell":818,"skill":null,"yellow":25,"grey":75}]}"#,
+    )?
+    assert doc.professions.lookup("cooking") == .Some("Cooking")
+    assert doc.recipes.len() == 1
+    assert doc.recipes[0].qty is .None && doc.recipes[0].product is .None
+    assert doc.recipes[0].reagents.len() == 1 && doc.recipes[0].reagents[0][0] == 4470
+
+    let snapshot: ItemsSnapshot = parse_items_document(
+        r#"{"fields":["id","bkey","sfx","name","minp","mkt","med"],"rows":[[1,"x","of the Bear","Variant",5,6,7],[1,"","","Plain",20,30,40],[2,"","","MinOnly",9,null,null]]}"#,
+    )?
+    assert snapshot.items.len() == 2
+    assert item_name(snapshot, 1) == .Some("Plain")
+    assert item_price(snapshot, 1) == .Some(30)
+    assert item_name(snapshot, 2) == .Some("MinOnly")
+    assert item_price(snapshot, 2) == .Some(9)
+}
+
+test "web snapshot round-trips through the wasm planner exports" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let snapshot: Snapshot = Snapshot {}
+        let snapshot_items: ItemsSnapshot = item_map([(1i64, "Herb", 10i64), (2i64, "Stone", 5i64)])
+        let _ = sync_umbral_catalog(mut snapshot, recipe_doc(), snapshot_items)
+        let _ = sync_umbral_prices(mut snapshot, snapshot_items, "rp", "alliance", "t0")?
+        snapshot.catalog_updated_at = "2026-12-29T00:00:00Z"
+
+        assert snapshot.markets.len() == 1
+        assert snapshot.markets[0].prices.len() == 2
+
+        // In-memory listing and planner match the DB-backed functions.
+        let prices: Map<str, i64> = price_map_for(snapshot, "rp", "alliance")
+        let db_listing: Vec<ProfessionCost> = listing_for(snapshot, "rp", "alliance", 60)?
+        let mem_listing: Vec<ProfessionCost> = profession_costs_from(snapshot.professions.view_of(), prices, "rp", "alliance", 60, 1, 0)?
+        assert mem_listing.len() == db_listing.len()
+        assert mem_listing[0].name == db_listing[0].name && mem_listing[0].cheapest == db_listing[0].cheapest
+        assert mem_listing[0].note == db_listing[0].note
+        assert mem_listing[1].cheapest == db_listing[1].cheapest && mem_listing[1].note == db_listing[1].note
+
+        // Range-restricted listing costs follow the From/To skill inputs.
+        let range_costs: Vec<ProfessionCost> = profession_costs_from(snapshot.professions.view_of(), prices, "rp", "alliance", 60, 20, 60)?
+        assert range_costs.len() == 2
+        assert range_costs[0].cheapest is .Some(_)
+        assert range_costs[0].cheapest != mem_listing[0].cheapest
+        assert range_costs[0].note == ""
+
+        // JSON round-trip through the wasm exports.
+        let json: str = std.json.encode(snapshot)
+        let json_bytes: Vec<u8> = std.bytes.of_str(json)
+        let handle: u64 = wpc_load(json_bytes.view_of())
+        assert handle != 0
+        let rs_bytes: Vec<u8> = std.bytes.of_str("rp")
+        let fa_bytes: Vec<u8> = std.bytes.of_str("alliance")
+        let out_list: [u8; 4096] = [0u8; 4096]
+        let n_list: i32 = wpc_list(handle, rs_bytes.view_of(), fa_bytes.view_of(), 60i32, 1i32, 0i32, mut out_list)
+        assert n_list > 0
+        let list_text: str = std.text.from_utf8_slice(out_list[0..std.i32.to_u64(n_list)])?
+        let list_resp: ListResponse = std.json.decode<ListResponse>(list_text)?
+        assert list_resp.ok && list_resp.rows.len() == 2
+        assert list_resp.rows[0].name == "Alchemy" && list_resp.rows[0].cheapest == .Some(57636)
+        assert list_resp.rows[1].note == "gathering (not costed)"
+
+        let out_range: [u8; 4096] = [0u8; 4096]
+        let n_range: i32 = wpc_list(handle, rs_bytes.view_of(), fa_bytes.view_of(), 60i32, 20i32, 60i32, mut out_range)
+        assert n_range > 0
+        let range_text: str = std.text.from_utf8_slice(out_range[0..std.i32.to_u64(n_range)])?
+        let range_resp: ListResponse = std.json.decode<ListResponse>(range_text)?
+        assert range_resp.ok && range_resp.rows.len() == 2
+        assert range_resp.rows[0].cheapest == range_costs[0].cheapest
+
+        let bad_range: [u8; 4096] = [0u8; 4096]
+        let n_bad: i32 = wpc_list(handle, rs_bytes.view_of(), fa_bytes.view_of(), 60i32, 0i32, 0i32, mut bad_range)
+        assert n_bad > 0
+        let bad_text: str = std.text.from_utf8_slice(bad_range[0..std.i32.to_u64(n_bad)])?
+        let bad_resp: ListResponse = std.json.decode<ListResponse>(bad_text)?
+        assert !bad_resp.ok && bad_resp.error.contains("--from-skill")
+
+        let prof_bytes: Vec<u8> = std.bytes.of_str("Alchemy")
+        let out_plan: [u8; 4096] = [0u8; 4096]
+        let n_plan: i32 = wpc_plan(handle, rs_bytes.view_of(), fa_bytes.view_of(), prof_bytes.view_of(), 60i32, 1i32, 0i32, mut out_plan)
+        assert n_plan > 0
+        let plan_text: str = std.text.from_utf8_slice(out_plan[0..std.i32.to_u64(n_plan)])?
+        let plan_resp: PlanResponse = std.json.decode<PlanResponse>(plan_text)?
+        assert plan_resp.ok && plan_resp.profession == "Alchemy"
+        assert plan_resp.total == 57636 && plan_resp.total_text == "5g 76s 36c"
+        assert plan_resp.steps.len() == 2 && plan_resp.steps[0].recipe == "Cheap Potion"
+        assert plan_resp.steps[0].crafts_text == "61"
+
+        // A too-small output buffer returns the negative required length.
+        let tiny: [u8; 8] = [0u8; 8]
+        let need: i32 = wpc_plan(handle, rs_bytes.view_of(), fa_bytes.view_of(), prof_bytes.view_of(), 60i32, 1i32, 0i32, mut tiny)
+        assert need < 0
+        assert wpc_free(handle) == 1u32
+        assert wpc_free(handle) == 0u32
+    }
+}
+
+test "wasm exports can resolve market sets and merge live API responses" {
+    let empty_snapshot: Snapshot = Snapshot {}
+    let empty_json: str = std.json.encode(empty_snapshot)
+    let empty_bytes: Vec<u8> = std.bytes.of_str(empty_json)
+    let handle: u64 = wpc_load(empty_bytes.view_of())
+    assert handle != 0
+    let rs_bytes: Vec<u8> = std.bytes.of_str("rp")
+
+    let houses: Vec<u8> = std.bytes.of_str(
+        r#"{"sets":[{"set":"R","ruleset":"rp","label":"Roleplay","empty":false}]}"#,
+    )
+    let out_set: [u8; 4096] = [0u8; 4096]
+    let n_set: i32 = wpc_resolve_set(houses.view_of(), rs_bytes.view_of(), mut out_set)
+    assert n_set > 0
+    let set_text: str = std.text.from_utf8_slice(out_set[0..std.i32.to_u64(n_set)])?
+    let set_resp: SetResponse = std.json.decode<SetResponse>(set_text)?
+    assert set_resp.ok && set_resp.set == "R" && set_resp.label == "Roleplay"
+
+    let items: Vec<u8> = std.bytes.of_str(
+        r#"{"fields":["id","bkey","sfx","name","minp","mkt","med"],"rows":[[1,"","","Herb",5,10,7],[2,"","","Stone",5,5,5]]}"#,
+    )
+    let recipes: Vec<u8> = std.bytes.of_str(
+        r#"{"professions":{"alchemy":"Alchemy"},"recipes":[{"name":"Cheap Potion","profession":"alchemy","qty":1,"reagents":[[1,2]],"taught_by":[],"product":null,"recipe":null,"spell":null,"skill":null,"yellow":30,"grey":60},{"name":"Better Potion","profession":"alchemy","qty":1,"reagents":[[2,1]],"taught_by":[],"product":null,"recipe":null,"spell":null,"skill":50,"yellow":60,"grey":100}]}"#,
+    )
+    let now: Vec<u8> = std.bytes.of_str("2026-12-29T00:00:00Z")
+    let out_sync: [u8; 4096] = [0u8; 4096]
+    let n_catalog: i32 = wpc_apply_catalog(handle, recipes.view_of(), items.view_of(), now.view_of(), mut out_sync)
+    assert n_catalog > 0
+    let catalog_text: str = std.text.from_utf8_slice(out_sync[0..std.i32.to_u64(n_catalog)])?
+    let catalog_resp: SyncResponse = std.json.decode<SyncResponse>(catalog_text)?
+    assert catalog_resp.ok && catalog_resp.updated == 2
+
+    let fa_bytes: Vec<u8> = std.bytes.of_str("alliance")
+    let out_prices: [u8; 4096] = [0u8; 4096]
+    let n_prices: i32 = wpc_apply_prices(handle, rs_bytes.view_of(), fa_bytes.view_of(), items.view_of(), now.view_of(), mut out_prices)
+    assert n_prices > 0
+    let prices_text: str = std.text.from_utf8_slice(out_prices[0..std.i32.to_u64(n_prices)])?
+    let prices_resp: SyncResponse = std.json.decode<SyncResponse>(prices_text)?
+    assert prices_resp.ok && prices_resp.updated == 2
+
+    let out_snapshot: [u8; 16384] = [0u8; 16384]
+    let n_snapshot: i32 = wpc_snapshot(handle, mut out_snapshot)
+    assert n_snapshot > 0
+    let snapshot_text: str = std.text.from_utf8_slice(out_snapshot[0..std.i32.to_u64(n_snapshot)])?
+    let merged: Snapshot = std.json.decode<Snapshot>(snapshot_text)?
+    assert merged.catalog_updated_at == "2026-12-29T00:00:00Z"
+    assert merged.markets.len() == 1 && merged.markets[0].prices.len() == 2
+    assert merged.professions.len() == 1 && merged.professions[0].name == "Alchemy"
+    assert merged.professions[0].recipes.len() == 2
+
+    let out_list: [u8; 4096] = [0u8; 4096]
+    let n_list: i32 = wpc_list(handle, rs_bytes.view_of(), fa_bytes.view_of(), 60i32, 1i32, 0i32, mut out_list)
+    assert n_list > 0
+    let list_text: str = std.text.from_utf8_slice(out_list[0..std.i32.to_u64(n_list)])?
+    let list_resp: ListResponse = std.json.decode<ListResponse>(list_text)?
+    assert list_resp.ok && list_resp.rows.len() == 1 && list_resp.rows[0].cheapest == .Some(57636)
+    assert wpc_free(handle) == 1u32
+}
+
+test "seed snapshot matches the seed listing path" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let snapshot: Snapshot = Snapshot {}
+        assert import_seed(mut snapshot, sample_seed())? == 3
+        let prices: Vec<AhPrice> = sample_prices()
+        assert upsert_ah_prices(mut snapshot, prices.view_of(), "rp", "alliance", "t0")? == 3
+
+        let price_map: Map<str, i64> = price_map_for(snapshot, "rp", "alliance")
+        let db_listing: Vec<ProfessionCost> = listing_for(snapshot, "rp", "alliance", 60)?
+        let mem_listing: Vec<ProfessionCost> = profession_costs_from(snapshot.professions.view_of(), price_map, "rp", "alliance", 60, 1, 0)?
+        assert mem_listing.len() == db_listing.len()
+        let i: u64 = 0
+        while i < db_listing.len() {
+            assert mem_listing[i].name == db_listing[i].name
+            assert mem_listing[i].cheapest == db_listing[i].cheapest
+            i += 1
+        }
+    }
+}
+
+test "mining is costed through smelting recipes instead of gathering-only" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let snapshot: Snapshot = Snapshot {}
+        let profs: Map<str, str> = std.Map.new<str, str>()
+        profs.insert("mining", "Mining")
+        let doc: RecipeDoc = RecipeDoc {
+            professions: profs,
+            recipes: [
+                RecipeRecord {
+                    name: "Smelt Copper",
+                    profession: "mining",
+                    qty: .Some(1),
+                    reagents: [[1i64, 1i64],],
+                    yellow: .Some(25),
+                    grey: .Some(70),
+                },
+            ],
+        }
+        let items: ItemsSnapshot = item_map([(1i64, "Copper Ore", 10i64)])
+        assert sync_umbral_catalog(mut snapshot, doc, items) == 1
+        assert sync_umbral_prices(mut snapshot, items, "rp", "alliance", "t0")? == 1
+
+        let listing: Vec<ProfessionCost> = listing_for(snapshot, "rp", "alliance", 60)?
+        assert listing.len() == 1 && listing[0].name == "Mining"
+        assert listing[0].cheapest is .Some(_)
+        assert listing[0].note == "partial"
+
+        let found_idx: Option<u64> = snapshot_profession_index(snapshot, "Mining", "rp", "alliance")
+        let .Some(idx) = found_idx else { return }
+        let prof_opt: Option<ProfessionData> = snapshot.professions.get_cloned(idx)
+        let .Some(prof) = prof_opt else { return }
+        let prices: Map<str, i64> = price_map_for(snapshot, "rp", "alliance")
+        let plan: ProfessionPlan = profession_plan_from(prof.recipes.view_of(), prices, prof.slug, 60, 1, 0)?
+        assert plan.steps.len() == 1 && plan.steps[0].recipe == "Smelt Copper"
+        assert plan.covered == 69 && plan.recipe_total > 0
+    }
+}
+
+test "planner reuses earlier crafted products before buying later reagents" {
+    let prices: Map<str, i64> = Map.new<str, i64>()
+    prices.insert("Cloth", 10)
+    prices.insert("Thread", 1)
+    prices.insert("Bolt", 100)
+    let recipes: Vec<RecipeEntry> = []
+    recipes.push(RecipeEntry {
+        name: "Bolt",
+        item_id: .Some(100),
+        product_quantity: 1,
+        required_skill: .None,
+        yellow: 20,
+        grey: 30,
+        needs_recipe_item: false,
+        materials: [RecipeMaterial { name: "Cloth", item_id: .Some(1), quantity: 1 }],
+        teach_items: [],
+    })
+    recipes.push(RecipeEntry {
+        name: "Bag",
+        item_id: .Some(200),
+        product_quantity: 1,
+        required_skill: .Some(30),
+        yellow: 30,
+        grey: 60,
+        needs_recipe_item: false,
+        materials: [
+            RecipeMaterial { name: "Bolt", item_id: .Some(100), quantity: 1 },
+            RecipeMaterial { name: "Thread", item_id: .Some(2), quantity: 1 },
+        ],
+        teach_items: [],
+    })
+    let plan: ProfessionPlan = profession_plan_from(recipes.view_of(), prices, "tailoring", 60, 1, 60)?
+    assert plan.steps.len() == 2
+    assert plan.steps[0].recipe == "Bolt" && plan.steps[0].reuse_savings == 0
+    assert plan.steps[1].recipe == "Bag" && plan.steps[1].reuse_savings > 4000
+    assert plan.reuse_total == plan.steps[1].reuse_savings
+    assert plan.total == plan.trainer_total + plan.recipe_total
+}
+
+test "planner keeps a yellow recipe longer when its product covers later demand" {
+    let prices: Map<str, i64> = Map.new<str, i64>()
+    prices.insert("Cloth", 10)
+    prices.insert("Thread", 1)
+    prices.insert("Bolt", 50)
+    let recipes: Vec<RecipeEntry> = []
+    recipes.push(RecipeEntry {
+        name: "Junk",
+        item_id: .Some(500),
+        product_quantity: 1,
+        required_skill: .None,
+        yellow: 10,
+        grey: 50,
+        needs_recipe_item: false,
+        materials: [RecipeMaterial { name: "Cloth", item_id: .Some(1), quantity: 1 }],
+        teach_items: [],
+    })
+    recipes.push(RecipeEntry {
+        name: "Bolt",
+        item_id: .Some(100),
+        product_quantity: 1,
+        required_skill: .None,
+        yellow: 20,
+        grey: 40,
+        needs_recipe_item: false,
+        materials: [RecipeMaterial { name: "Cloth", item_id: .Some(1), quantity: 1 }],
+        teach_items: [],
+    })
+    recipes.push(RecipeEntry {
+        name: "Bag",
+        item_id: .Some(200),
+        product_quantity: 1,
+        required_skill: .Some(40),
+        yellow: 40,
+        grey: 60,
+        needs_recipe_item: false,
+        materials: [
+            RecipeMaterial { name: "Bolt", item_id: .Some(100), quantity: 1 },
+            RecipeMaterial { name: "Thread", item_id: .Some(2), quantity: 1 },
+        ],
+        teach_items: [],
+    })
+    let plan: ProfessionPlan = profession_plan_from(recipes.view_of(), prices, "tailoring", 60, 1, 60)?
+    let bolt_to: i64 = 0
+    let bag_reuse: i64 = 0
+    for step in plan.steps {
+        if step.recipe == "Bolt" && step.to_skill > bolt_to { bolt_to = step.to_skill }
+        if step.recipe == "Bag" && step.reuse_savings > bag_reuse { bag_reuse = step.reuse_savings }
+    }
+    assert bolt_to > 30
+    assert bag_reuse > 0
+}

@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WoW Forever Price-Checker</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="app">
+    <header class="hero">
+      <div>
+        <p class="eyebrow">World of Warcraft: Forever</p>
+        <h1>Profession Price-Checker</h1>
+        <p class="subtitle">Cheapest leveling estimates from real recipes and auction-house prices, computed in your browser by the Blood WebAssembly planner.</p>
+      </div>
+      <nav class="credit" aria-label="Data attribution">
+        <span>Prices:</span>
+        <a href="https://umbralmarket.com/forever" target="_blank" rel="noopener noreferrer">Data by Umbral Market</a>
+      </nav>
+    </header>
+
+    <section class="panel controls" aria-label="Market and character settings">
+      <div class="field">
+        <label for="ruleset">Ruleset</label>
+        <select id="ruleset"></select>
+      </div>
+      <div class="field">
+        <label for="faction">Faction</label>
+        <select id="faction"></select>
+      </div>
+      <div class="field">
+        <label for="region">Region</label>
+        <select id="region">
+          <option value="eu">EU</option>
+          <option value="us">US</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="character-level">Character level</label>
+        <input id="character-level" type="number" min="1" max="60" step="1" value="60" inputmode="numeric">
+      </div>
+      <div class="field market-meta">
+        <span class="field-label">Market snapshot</span>
+        <span id="market-meta" class="meta-value">—</span>
+      </div>
+      <div class="field">
+        <span class="field-label">Live data</span>
+        <button id="refresh-button" class="refresh-button" type="button">Refresh from Umbral Market</button>
+      </div>
+    </section>
+
+    <div id="status" class="status" role="status">Loading planner…</div>
+    <div id="error" class="error hidden" role="alert"></div>
+
+    <div class="layout">
+      <section class="panel list-panel" aria-labelledby="professions-title">
+        <div class="panel-head">
+          <h2 id="professions-title">Professions</h2>
+          <span id="list-count" class="pill"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table clickable-rows">
+            <thead>
+              <tr>
+                <th scope="col">Profession</th>
+                <th scope="col" class="num">Cheapest (est.)</th>
+              </tr>
+            </thead>
+            <tbody id="profession-rows"></tbody>
+          </table>
+        </div>
+        <p id="list-empty" class="empty hidden">No professions match this market.</p>
+        <p class="credit-line">Prices: <a href="https://umbralmarket.com/forever" target="_blank" rel="noopener noreferrer">Data by Umbral Market</a></p>
+      </section>
+
+      <section class="panel plan-panel" aria-labelledby="plan-title">
+        <div class="panel-head">
+          <h2 id="plan-title">Leveling plan</h2>
+          <span id="plan-market" class="pill"></span>
+        </div>
+
+        <div class="range-controls">
+          <div class="field">
+            <label for="from-skill">From skill</label>
+            <input id="from-skill" type="number" min="1" max="299" step="1" value="1" inputmode="numeric">
+          </div>
+          <div class="field">
+            <label for="to-skill">To skill</label>
+            <input id="to-skill" type="number" min="2" max="300" step="1" placeholder="auto (cap)" inputmode="numeric">
+          </div>
+          <p class="hint">From/To skill apply to this plan and to every profession total in the list. Leave <em>To skill</em> empty for the highest rank available at your character level.</p>
+        </div>
+
+        <div id="plan-body" class="plan-body">
+          <p class="empty">Select a profession to see its rank requirements and recipe steps.</p>
+        </div>
+        <p class="credit-line">Prices: <a href="https://umbralmarket.com/forever" target="_blank" rel="noopener noreferrer">Data by Umbral Market</a></p>
+      </section>
+    </div>
+
+    <footer class="footer">
+      <p><strong>Estimate:</strong> expected crafts use orange = 100% and yellow/green chance = (grey − skill) / (grey − yellow); trainer recipe orange is approximated as yellow − 30; per-step cost is rounded up to copper. Actual results vary with RNG.</p>
+      <p>Prices: <a href="https://umbralmarket.com/forever" target="_blank" rel="noopener noreferrer">Data by Umbral Market</a> (umbralmarket.com/forever). Recipe names link to their Umbral Market item pages. The page reads the same JSON snapshot as the CLI (<code>web/data.json</code>) and can refresh prices and recipes directly from the Umbral Market API in your browser.</p>
+    </footer>
+  </main>
+
+  <noscript>
+    <p class="error">This page needs JavaScript and WebAssembly enabled.</p>
+  </noscript>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

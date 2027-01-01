@@ -1,0 +1,1610 @@
+/// WoW Price-Checker: keeps one JSON snapshot of professions, recipes,
+/// materials and auction-house prices in `web/data.json` (shared with the
+/// static web planner), and computes the cheapest cost to level each profession.
+///
+/// Real-data source: Umbral Market's WoW Forever API:
+///   https://umbralmarket.com/api/forever/v1
+/// Required attribution: Data by Umbral Market (https://umbralmarket.com/forever).
+namespace wow_price_checker
+
+priv const APP_NAME: str = "wow-price-checker"
+priv const VERSION: str = "0.4.0"
+priv const STORE_FILE: str = "web/data.json"
+priv const UMBRAL_BASE: str = "https://umbralmarket.com/api/forever/v1"
+priv const UMBRAL_CREDIT: str = "Data by Umbral Market (https://umbralmarket.com/forever)"
+priv const MAX_SKILL: i64 = 300
+/// AH prices are refreshed hourly; recipes are refreshed daily.
+priv const PRICE_TTL_SECONDS: i64 = 3600
+priv const CATALOG_TTL_SECONDS: i64 = 86400
+/// Trainer-taught recipes from the free API omit their orange threshold;
+/// approximate it as 30 skill below yellow so low-level recipes are usable.
+priv const TRAINER_ORANGE_WINDOW: i64 = 30
+
+/// An invalid value supplied by the user (seed file, price list, filter or API payload).
+@derive(std.Show, std.Eq)
+pub struct InvalidInput {
+    pub message: str,
+}
+
+/// One auction-house material price from `--ah-file` / `--ah-url`.
+@derive(std.Json, std.Show, std.Eq)
+pub struct AhPrice {
+    pub name: str,
+    pub price: i64,
+    pub updated_at: str = "",
+    pub item_id: Option<i64> = .None,
+}
+
+/// Seed document accepted by `--seed`.
+@derive(std.Json)
+pub struct Seed {
+    pub professions: Vec<SeedProfession> = [],
+}
+
+/// One profession in a seed document.
+@derive(std.Json)
+pub struct SeedProfession {
+    pub name: str,
+    pub ruleset: str = "rp",
+    pub faction: str = "all",
+    pub skills: Vec<SeedSkill> = [],
+}
+
+/// One trainable skill step in a seed profession.
+@derive(std.Json)
+pub struct SeedSkill {
+    pub name: str,
+    pub training_cost: i64 = 0,
+    pub pattern: Option<SeedPattern> = .None,
+}
+
+/// A craftable pattern that can replace training for the skill it belongs to.
+@derive(std.Json)
+pub struct SeedPattern {
+    pub name: str,
+    pub description: str = "",
+    pub cost: i64 = 0,
+    pub materials: Vec<SeedMaterial> = [],
+}
+
+/// One material consumed by a seed pattern.
+@derive(std.Json)
+pub struct SeedMaterial {
+    pub name: str,
+    pub quantity: i64 = 1,
+}
+
+/// One recipe from the Umbral Market `/recipes` endpoint.
+@derive(std.Json)
+pub struct RecipeRecord {
+    pub recipe: Option<i64> = .None,
+    pub spell: Option<i64> = .None,
+    pub name: str,
+    pub profession: str,
+    pub product: Option<i64> = .None,
+    pub qty: Option<i64> = .None,
+    pub reagents: Vec<Vec<i64>> = [],
+    pub taught_by: Vec<i64> = [],
+    pub skill: Option<i64> = .None,
+    pub yellow: Option<i64> = .None,
+    pub grey: Option<i64> = .None,
+}
+
+/// The `/recipes` response document.
+@derive(std.Json)
+pub struct RecipeDoc {
+    pub professions: Map<str, str> = std.Map.new(),
+    pub recipes: Vec<RecipeRecord> = [],
+}
+
+/// One ruleset entry from the `/houses` endpoint.
+@derive(std.Json)
+pub struct HouseSet {
+    pub set: str,
+    pub ruleset: Option<str> = .None,
+    pub label: str = "",
+    pub empty: bool = false,
+}
+
+/// The `/houses` response document.
+@derive(std.Json)
+pub struct HousesDoc {
+    pub sets: Vec<HouseSet> = [],
+}
+
+/// One collapsed auction item from the `/items` endpoint.
+@derive(std.Show, std.Eq)
+pub struct ItemPrice {
+    pub id: i64,
+    pub name: str,
+    pub price: Option<i64>,
+    pub plain: bool,
+}
+
+/// Collapsed `/items` snapshot keyed by item id.
+pub struct ItemsSnapshot {
+    pub items: Map<i64, ItemPrice>,
+}
+
+/// Everything one `--sync` call fetches from Umbral Market.
+pub struct SyncPayload {
+    pub set: str,
+    pub api_region: str,
+    pub ruleset: str,
+    pub faction: str,
+    pub recipes: RecipeDoc,
+    pub items: ItemsSnapshot,
+}
+
+/// A profession together with its computed cheapest cost and coverage note.
+@derive(std.Show, std.Eq)
+pub struct ProfessionCost {
+    pub name: str,
+    pub ruleset: str,
+    pub faction: str,
+    pub cheapest: Option<i64>,
+    pub note: str,
+}
+
+/// One contiguous skill range using one recipe.
+@derive(std.Show)
+pub struct PlanStep {
+    pub recipe: str,
+    pub item_id: Option<i64> = .None,
+    pub product_quantity: i64 = 1,
+    pub needs_recipe_item: bool = false,
+    pub materials: Vec<RecipeMaterial> = [],
+    pub from_skill: i64,
+    pub to_skill: i64,
+    pub crafts: f64,
+    pub craft_cost: i64,
+    pub recipe_cost: i64,
+    pub total: i64,
+    /// Copper saved by using products left over from earlier steps.
+    pub reuse_savings: i64 = 0,
+}
+
+/// One profession rank requirement (trainer/book/quest).
+@derive(std.Show, std.Eq)
+pub struct RankStep {
+    pub rank: str,
+    pub at_skill: i64,
+    pub character_level: i64,
+    pub cost: i64,
+    pub source: str,
+}
+
+/// Result of planning one profession from `start_skill` to `max_skill`.
+@derive(std.Show)
+pub struct ProfessionPlan {
+    pub steps: Vec<PlanStep>,
+    pub ranks: Vec<RankStep>,
+    pub trainer_total: i64,
+    pub recipe_total: i64,
+    pub total: i64,
+    pub covered: i64,
+    pub start_skill: i64,
+    pub max_skill: i64,
+    pub character_level: i64,
+    pub required_character_level: i64,
+    pub reuse_total: i64 = 0,
+}
+
+/// Summary counts for one invocation.
+@derive(std.Show, std.Eq)
+pub struct CacheStats {
+    pub professions: u64,
+    pub total_professions: u64,
+    pub skills: u64,
+    pub patterns: u64,
+    pub materials: u64,
+    pub ah_prices: u64,
+    pub latest_update: str,
+    pub training_total: i64,
+}
+
+/// One material ingredient line of a recipe.
+@derive(std.Json, std.Show, std.Eq)
+pub struct RecipeMaterial {
+    pub name: str,
+    pub item_id: Option<i64> = .None,
+    pub quantity: i64,
+}
+
+/// One recipe (pattern) with its reagents and teach items.
+@derive(std.Json, std.Show)
+pub struct RecipeEntry {
+    pub name: str,
+    pub item_id: Option<i64> = .None,
+    pub product_quantity: i64 = 1,
+    pub required_skill: Option<i64> = .None,
+    pub yellow: i64,
+    pub grey: i64,
+    pub needs_recipe_item: bool = false,
+    pub materials: Vec<RecipeMaterial> = [],
+    pub teach_items: Vec<str> = [],
+}
+
+/// One seed-model pattern cost and its material lines.
+@derive(std.Json, std.Show)
+pub struct SeedPatternEntry {
+    pub cost: i64 = 0,
+    pub materials: Vec<RecipeMaterial> = [],
+}
+
+/// One seed-model skill step.
+@derive(std.Json, std.Show)
+pub struct SeedSkillEntry {
+    pub name: str = "",
+    pub training_cost: i64 = 0,
+    pub pattern: Option<SeedPatternEntry> = .None,
+}
+
+/// One profession with its recipe catalog and/or seed skills.
+@derive(std.Json, std.Show)
+pub struct ProfessionData {
+    pub name: str,
+    pub ruleset: str = "all",
+    pub faction: str = "all",
+    pub slug: str = "",
+    pub recipes: Vec<RecipeEntry> = [],
+    pub skills: Vec<SeedSkillEntry> = [],
+}
+
+/// One named auction-house price.
+@derive(std.Json, std.Show, std.Eq)
+pub struct NamedPrice {
+    pub name: str,
+    pub price: i64,
+}
+
+/// One ruleset/faction market with its current AH prices.
+@derive(std.Json, std.Show)
+pub struct MarketSnapshot {
+    pub ruleset: str,
+    pub faction: str,
+    pub updated_at: str = "",
+    pub prices: Vec<NamedPrice> = [],
+}
+
+/// Catalog and price snapshot consumed by the WebAssembly web interface.
+@derive(std.Json, std.Show)
+pub struct Snapshot {
+    pub generated_at: str = "",
+    pub catalog_updated_at: str = "",
+    pub markets: Vec<MarketSnapshot> = [],
+    pub professions: Vec<ProfessionData> = [],
+}
+
+/// Normalize ruleset aliases to Umbral Market slugs.
+/// `pve` -> `normal`, `roleplay` -> `rp`, etc. Unknown names pass through lowercased.
+pub fn canonical_ruleset(ruleset: str) -> str {
+    let lower: str = std.text.ascii_lower_str(ruleset.trim())
+    if lower == "pve" || lower == "normal" {
+        "normal"
+    } else if lower == "roleplay" || lower == "rp" {
+        "rp"
+    } else if lower == "roleplay pvp" || lower == "roleplay-pvp" || lower == "rp-pvp" || lower == "rppvp" {
+        "rppvp"
+    } else {
+        lower
+    }
+}
+
+/// Normalize a faction name to lowercase.
+pub fn canonical_faction(faction: str) -> str {
+    std.text.ascii_lower_str(faction.trim())
+}
+
+/// Decode an AH price payload: a JSON array of `{name, price, updated_at}`.
+pub fn parse_ah_prices(text: str) -> Vec<AhPrice> fails { std.json.Bad } {
+    std.json.decode<Vec<AhPrice>>(text)?
+}
+
+/// Decode a `/recipes` response document.
+pub fn parse_recipes_document(text: str) -> RecipeDoc fails { std.json.Bad } {
+    std.json.decode<RecipeDoc>(text)?
+}
+
+/// Decode a `/houses` response document.
+pub fn parse_houses_document(text: str) -> HousesDoc fails { std.json.Bad } {
+    std.json.decode<HousesDoc>(text)?
+}
+
+priv fn cursor_number_or_none(c: std.json.Cursor) -> Option<i64> fails { std.json.Bad } {
+    if c.kind()? is .Null { .None } else { .Some(c.as_i64()?) }
+}
+
+priv fn require_column(index: Option<u64>, name: str) -> u64 fails { InvalidInput } {
+    let .Some(i) = index else {
+        fail InvalidInput { message: "Umbral items response has no '${name}' column" }
+    }
+    i
+}
+
+/// Decode an `/items` response into a map keyed by item id.
+/// Plain (no bkey/sfx) rows win over variant rows. `price` is the market value
+/// when positive, else the lowest buyout, else the median.
+pub fn parse_items_document(text: str) -> ItemsSnapshot fails { std.json.Bad, InvalidInput } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let doc: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let fields_cursor: std.json.Cursor = doc.field("fields")?
+    let id_index: Option<u64> = .None
+    let bkey_index: Option<u64> = .None
+    let sfx_index: Option<u64> = .None
+    let name_index: Option<u64> = .None
+    let minp_index: Option<u64> = .None
+    let mkt_index: Option<u64> = .None
+    let med_index: Option<u64> = .None
+    let column: u64 = 0
+    while fields_cursor.next_elem()? is .Some(field) {
+        let field_name: str = field.as_str()?
+        if field_name == "id" {
+            id_index = .Some(column)
+        } else if field_name == "bkey" {
+            bkey_index = .Some(column)
+        } else if field_name == "sfx" {
+            sfx_index = .Some(column)
+        } else if field_name == "name" {
+            name_index = .Some(column)
+        } else if field_name == "minp" {
+            minp_index = .Some(column)
+        } else if field_name == "mkt" {
+            mkt_index = .Some(column)
+        } else if field_name == "med" {
+            med_index = .Some(column)
+        }
+        column += 1
+    }
+    let id_col: u64 = require_column(id_index, "id")?
+    let bkey_col: u64 = require_column(bkey_index, "bkey")?
+    let sfx_col: u64 = require_column(sfx_index, "sfx")?
+    let name_col: u64 = require_column(name_index, "name")?
+    let minp_col: u64 = require_column(minp_index, "minp")?
+    let mkt_col: u64 = require_column(mkt_index, "mkt")?
+    let med_col: u64 = require_column(med_index, "med")?
+
+    let items: Map<i64, ItemPrice> = Map.new<i64, ItemPrice>()
+    let rows_cursor: std.json.Cursor = doc.field("rows")?
+    while rows_cursor.next_elem()? is .Some(row) {
+        let id: i64 = row.index(id_col)?.as_i64()?
+        let name: str = row.index(name_col)?.as_str()?
+        let bkey: str = row.index(bkey_col)?.as_str()?
+        let sfx: str = row.index(sfx_col)?.as_str()?
+        let minp: Option<i64> = cursor_number_or_none(row.index(minp_col)?)?
+        let mkt: Option<i64> = cursor_number_or_none(row.index(mkt_col)?)?
+        let med: Option<i64> = cursor_number_or_none(row.index(med_col)?)?
+        let price: Option<i64> = if mkt is .Some(v) && v > 0 {
+            mkt
+        } else if minp is .Some(v) && v > 0 {
+            minp
+        } else if med is .Some(v) && v > 0 {
+            med
+        } else {
+            .None
+        }
+        let plain: bool = bkey.is_empty() && sfx.is_empty()
+        let keep_new: bool = true
+        if items.get_view(id) is .Some(existing) {
+            keep_new = plain && !existing.plain
+        }
+        if keep_new {
+            items.insert(id, ItemPrice { id, name, price, plain })
+        }
+    }
+    ItemsSnapshot { items }
+}
+
+pub fn item_name(snapshot: ItemsSnapshot, item_id: i64) -> Option<str> {
+    if snapshot.items.get_view(item_id) is .Some(item) { .Some(item.name.clone()) } else { .None }
+}
+
+pub fn item_price(snapshot: ItemsSnapshot, item_id: i64) -> Option<i64> {
+    if snapshot.items.get_view(item_id) is .Some(item) { item.price } else { .None }
+}
+
+priv fn make_client_request(url: str, total_ms: u64, max_bytes: u64) -> http.ClientRequest {
+    http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { total_ms })
+        .with_max_response_bytes(max_bytes)
+}
+
+priv fn fetch_text(url: str) -> str needs { http.Client } fails { http.ClientError } {
+    let req: http.ClientRequest = try {
+        make_client_request(url, 60_000, 16 * 1024 * 1024).with_header("User-Agent", "wow-price-checker/${VERSION}")?
+    } catch {
+        http.InvalidHeader.EmptyName => make_client_request(url, 60_000, 16 * 1024 * 1024),
+        http.InvalidHeader.BadNameByte { .. } => make_client_request(url, 60_000, 16 * 1024 * 1024),
+        http.InvalidHeader.BadValueByte { .. } => make_client_request(url, 60_000, 16 * 1024 * 1024),
+        http.InvalidHeader.EmptyBearerToken => make_client_request(url, 60_000, 16 * 1024 * 1024),
+    }
+    let resp: http.ClientResponse = http.Client.execute(req)?
+    let ok: http.ClientResponse = resp.filter_status_ok()?
+    ok.text()?
+}
+
+/// Fetch an AH price payload from `url` and decode it.
+pub fn fetch_ah_prices(url: str) -> Vec<AhPrice> needs { http.Client } fails { http.ClientError } {
+    let req: http.ClientRequest = try {
+        make_client_request(url, 30_000, 4 * 1024 * 1024).with_header("User-Agent", "wow-price-checker/${VERSION}")?
+    } catch {
+        http.InvalidHeader.EmptyName => make_client_request(url, 30_000, 4 * 1024 * 1024),
+        http.InvalidHeader.BadNameByte { .. } => make_client_request(url, 30_000, 4 * 1024 * 1024),
+        http.InvalidHeader.BadValueByte { .. } => make_client_request(url, 30_000, 4 * 1024 * 1024),
+        http.InvalidHeader.EmptyBearerToken => make_client_request(url, 30_000, 4 * 1024 * 1024),
+    }
+    let resp: http.ClientResponse = http.Client.execute(req)?
+    let ok: http.ClientResponse = resp.filter_status_ok()?
+    ok.json<Vec<AhPrice>>()?
+}
+
+/// Resolve the Umbral Market set letter for a canonical ruleset.
+pub fn resolve_set(houses: HousesDoc, ruleset: str) -> Option<HouseSet> {
+    let want: str = canonical_ruleset(ruleset)
+    for s in houses.sets {
+        if s.ruleset is .Some(slug) && canonical_ruleset(slug) == want {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+/// Fetch the real WoW Forever recipes and/or AH item prices from Umbral Market.
+pub fn fetch_umbral_payload(api_region: str, ruleset: str, faction: str, include_catalog: bool) -> SyncPayload needs { http.Client } fails { http.ClientError, std.json.Bad, InvalidInput } {
+    let reg: str = std.text.ascii_lower_str(api_region.trim())
+    if reg != "eu" && reg != "us" {
+        fail InvalidInput { message: "region must be 'eu' or 'us', got '${api_region}'" }
+    }
+    let canon_ruleset: str = canonical_ruleset(ruleset)
+    let canon_faction: str = canonical_faction(faction)
+    if canon_ruleset == "all" || canon_ruleset.is_empty() {
+        fail InvalidInput { message: "--sync needs a specific ruleset (rp, pvp, normal/pve or rppvp)" }
+    }
+    if canon_faction == "all" || canon_faction.is_empty() {
+        fail InvalidInput { message: "--sync needs a specific faction (alliance, horde or neutral)" }
+    }
+    if canon_faction != "alliance" && canon_faction != "horde" && canon_faction != "neutral" {
+        fail InvalidInput { message: "unknown faction '${faction}' (use alliance, horde or neutral)" }
+    }
+
+    let houses_text: str = fetch_text("${UMBRAL_BASE}/houses?region=${reg}")?
+    let houses: HousesDoc = parse_houses_document(houses_text)?
+    let set_opt: Option<HouseSet> = resolve_set(houses, canon_ruleset)
+    let .Some(house_set) = set_opt else {
+        fail InvalidInput { message: "Umbral Market has no '${canon_ruleset}' ruleset in region '${reg}'" }
+    }
+    if house_set.empty {
+        fail InvalidInput { message: "the '${canon_ruleset}' ruleset auction houses are empty" }
+    }
+    let set: str = house_set.set.clone()
+
+    let items_url: str = "${UMBRAL_BASE}/items?region=${reg}&set=${set}&faction=${canon_faction}"
+    let items_text: str = fetch_text(items_url)?
+    let items: ItemsSnapshot = parse_items_document(items_text)?
+
+    let recipes: RecipeDoc = if include_catalog {
+        let recipes_text: str = fetch_text("${UMBRAL_BASE}/recipes")?
+        parse_recipes_document(recipes_text)?
+    } else {
+        RecipeDoc {}
+    }
+
+    SyncPayload {
+        set,
+        api_region: reg,
+        ruleset: canon_ruleset,
+        faction: canon_faction,
+        recipes,
+        items,
+    }
+}
+
+/// Whether a stored ruleset/faction pair is selected by the `--ruleset` / `--faction` filters.
+/// A stored `all` in either field matches every selected value.
+pub fn profession_filter_matches(p_ruleset: str, p_faction: str, ruleset: str, faction: str) -> bool {
+    let want_ruleset: str = canonical_ruleset(ruleset)
+    let want_faction: str = canonical_faction(faction)
+    let ruleset_ok: bool = want_ruleset == "all"
+        || std.text.eq_ignore_ascii_case(p_ruleset, "all")
+        || canonical_ruleset(p_ruleset) == want_ruleset
+    let faction_ok: bool = want_faction == "all"
+        || std.text.eq_ignore_ascii_case(p_faction, "all")
+        || canonical_faction(p_faction) == want_faction
+    ruleset_ok && faction_ok
+}
+
+/// Total price of the given material lines, or `.None` if any material has no AH price.
+pub fn recipe_material_cost(materials: [RecipeMaterial], prices: Map<str, i64>) -> Option<i64> fails { std.Overflow } {
+    let total: i64 = 0
+    for m in materials {
+        if m.name.is_empty() { return .None }
+        let .Some(price) = prices.lookup(m.name) else { return .None }
+        let line_total: i64 = std.i64.checked_mul(m.quantity, price)?
+        total = std.i64.checked_add(total, line_total)?
+    }
+    .Some(total)
+}
+
+/// Cheapest purchase price among the items that teach a recipe, or `.None` when none is priced.
+pub fn recipe_teach_cost(teach_items: [str], prices: Map<str, i64>) -> Option<i64> {
+    if teach_items.len() == 0 { return .None }
+    let best: Option<i64> = .None
+    for name in teach_items {
+        if prices.lookup(name) is .Some(price) {
+            if best is .Some(prev) {
+                if price < prev { best = .Some(price) }
+            } else {
+                best = .Some(price)
+            }
+        }
+    }
+    best
+}
+
+/// Seed-model cost: each skill costs min(training, pattern craft + priced materials).
+pub fn profession_cost_from(skills: [SeedSkillEntry], prices: Map<str, i64>) -> i64 fails { std.Overflow } {
+    let total: i64 = 0
+    for s in skills {
+        let best: i64 = s.training_cost
+        if s.pattern is .Some(pattern) {
+            let material_total: Option<i64> = recipe_material_cost(pattern.materials.view_of(), prices)?
+            if material_total is .Some(materials_cost) {
+                let pattern_total: i64 = std.i64.checked_add(pattern.cost, materials_cost)?
+                if pattern_total < best { best = pattern_total }
+            }
+        }
+        total = std.i64.checked_add(total, best)?
+    }
+    total
+}
+
+priv struct RecipeChoice {
+    id: i64,
+    name: str,
+    item_id: Option<i64>,
+    product_quantity: i64,
+    needs_recipe_item: bool,
+    materials: Vec<RecipeMaterial>,
+    start: i64,
+    yellow: i64,
+    grey: i64,
+    craft_cost: i64,
+    teach_cost: i64,
+    product_price: Option<i64>,
+}
+
+/// Expected consumption of one craftable item at one skill point.
+@derive(Copy)
+priv struct ItemDemand {
+    item_id: i64,
+    quantity: f64,
+}
+
+/// Steps, costs and coverage built from a per-skill recipe pick list.
+priv struct BuiltSteps {
+    steps: Vec<PlanStep>,
+    recipe_total: i64,
+    reuse_total: i64,
+    covered: i64,
+}
+
+/// Expected crafts for one skill point at `skill`:
+/// orange = 1 craft, yellow/green = (grey - yellow) / (grey - skill).
+priv fn expected_crafts_for(yellow: i64, grey: i64, skill: i64) -> f64 {
+    if skill < yellow { return 1.0 }
+    let denominator: i64 = grey - yellow
+    if denominator <= 0 { return 0.0 }
+    let numerator: i64 = grey - skill
+    if numerator <= 0 { return 0.0 }
+    denominator.to_f64() / numerator.to_f64()
+}
+
+/// AH price per unit keyed by item id, taken from material lines.
+priv fn material_prices_by_item(recipes: [RecipeEntry], prices: Map<str, i64>) -> Map<i64, i64> {
+    let map: Map<i64, i64> = Map.new<i64, i64>()
+    for r in recipes {
+        for m in r.materials.view_of() {
+            if m.item_id is .Some(id) {
+                if prices.lookup(m.name) is .Some(price) {
+                    let keep: bool = if map.lookup(id) is .Some(prev) { price < prev } else { true }
+                    if keep {
+                        map.insert(id, price)
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Pick one recipe per skill point, optionally crediting products that later
+/// steps need and consuming leftover crafted products before buying materials.
+priv fn select_picks(
+    choices: Vec<RecipeChoice>,
+    start: i64,
+    max_skill: i64,
+    profile: Vec<Vec<ItemDemand>>,
+    prices: Map<str, i64>,
+    with_reuse: bool,
+) -> Vec<Option<u64>> {
+    let stock: Map<i64, f64> = Map.new<i64, f64>()
+    let future: Map<i64, f64> = Map.new<i64, f64>()
+    if with_reuse {
+        let pi: u64 = 0
+        while pi < profile.len() {
+            for d in profile[pi] {
+                let prev: f64 = future.lookup(d.item_id) ?? 0.0
+                future.insert(d.item_id, prev + d.quantity)
+            }
+            pi += 1
+        }
+    }
+    let picks: Vec<Option<u64>> = []
+    let seen: Set<i64> = Set.new<i64>()
+    let skill: i64 = start
+    while skill < max_skill {
+        if with_reuse {
+            let offset: u64 = (skill - start).to_u64()
+            if offset < profile.len() {
+                for d in profile[offset] {
+                    let prev: f64 = future.lookup(d.item_id) ?? 0.0
+                    let next: f64 = prev - d.quantity
+                    future.insert(d.item_id, if next > 0.0 { next } else { 0.0 })
+                }
+            }
+        }
+        let best_index: Option<u64> = .None
+        let best_eff: f64 = 0.0
+        let count: u64 = choices.len()
+        let ci: u64 = 0
+        while ci < count {
+            if choices.get_view(ci) is .Some(choice) {
+                if choice.start <= skill && skill < choice.grey {
+                    let expected: f64 = expected_crafts_for(choice.yellow, choice.grey, skill)
+                    let eff: f64 = if with_reuse {
+                        let paid_cost: f64 = 0.0
+                        for m in choice.materials.view_of() {
+                            let need: f64 = expected * m.quantity.to_f64()
+                            let free: f64 = 0.0
+                            if m.item_id is .Some(id) {
+                                if stock.lookup(id) is .Some(have) {
+                                    if have > 0.0 {
+                                        free = if need < have { need } else { have }
+                                    }
+                                }
+                            }
+                            let price: i64 = prices.lookup(m.name) ?? 0
+                            paid_cost += (need - free) * price.to_f64()
+                        }
+                        let credit: f64 = 0.0
+                        if choice.item_id is .Some(pid) {
+                            if choice.product_price is .Some(pp) {
+                                let produced: f64 = expected * choice.product_quantity.to_f64()
+                                let existing: f64 = stock.lookup(pid) ?? 0.0
+                                let wanted: f64 = future.lookup(pid) ?? 0.0
+                                let deficit: f64 = wanted - existing
+                                if deficit > 0.0 {
+                                    let credited: f64 = if produced < deficit { produced } else { deficit }
+                                    credit = credited * pp.to_f64()
+                                }
+                            }
+                        }
+                        paid_cost - credit
+                    } else {
+                        expected * choice.craft_cost.to_f64()
+                    }
+                    let eff_with_teach: f64 = eff
+                    if !seen.contains(choice.id) && choice.teach_cost > 0 {
+                        let remaining: i64 = choice.grey - skill
+                        if remaining > 0 {
+                            eff_with_teach += choice.teach_cost.to_f64() / remaining.to_f64()
+                        }
+                    }
+                    if best_index is .None || eff_with_teach < best_eff {
+                        best_index = .Some(ci)
+                        best_eff = eff_with_teach
+                    }
+                }
+            }
+            ci += 1
+        }
+        if best_index is .Some(bi) {
+            if choices.get_view(bi) is .Some(chosen) {
+                if with_reuse {
+                    let chosen_expected: f64 = expected_crafts_for(chosen.yellow, chosen.grey, skill)
+                    for m in chosen.materials.view_of() {
+                        let need: f64 = chosen_expected * m.quantity.to_f64()
+                        if m.item_id is .Some(id) {
+                            if stock.lookup(id) is .Some(have) {
+                                if have > 0.0 {
+                                    let used: f64 = if need < have { need } else { have }
+                                    stock.insert(id, have - used)
+                                }
+                            }
+                        }
+                    }
+                    if chosen.item_id is .Some(pid) {
+                        let produced: f64 = chosen_expected * chosen.product_quantity.to_f64()
+                        if produced > 0.0 {
+                            let prev: f64 = stock.lookup(pid) ?? 0.0
+                            stock.insert(pid, prev + produced)
+                        }
+                    }
+                }
+                let _ = seen.insert(chosen.id)
+            }
+        }
+        picks.push(best_index)
+        skill += 1
+    }
+    picks
+}
+
+/// Expected consumption of craftable items per skill point for a pick list.
+priv fn demand_profile_from(choices: Vec<RecipeChoice>, picks: Vec<Option<u64>>, start: i64) -> Vec<Vec<ItemDemand>> {
+    let profile: Vec<Vec<ItemDemand>> = []
+    let idx: u64 = 0
+    let skill: i64 = start
+    while idx < picks.len() {
+        let entries: Vec<ItemDemand> = []
+        let pick: Option<u64> = picks.get_cloned(idx) ?? .None
+        if pick is .Some(ci) {
+            if choices.get_view(ci) is .Some(choice) {
+                let expected: f64 = expected_crafts_for(choice.yellow, choice.grey, skill)
+                for m in choice.materials.view_of() {
+                    if m.item_id is .Some(id) {
+                        let qty: f64 = expected * m.quantity.to_f64()
+                        let found: Option<u64> = .None
+                        let ei: u64 = 0
+                        while ei < entries.len() {
+                            if entries[ei].item_id == id {
+                                found = .Some(ei)
+                            }
+                            ei += 1
+                        }
+                        if found is .Some(pos) {
+                            let prev_qty: f64 = entries[pos].quantity
+                            entries[pos] = ItemDemand { item_id: id, quantity: prev_qty + qty }
+                        } else {
+                            entries.push(ItemDemand { item_id: id, quantity: qty })
+                        }
+                    }
+                }
+            }
+        }
+        profile.push(entries)
+        idx += 1
+        skill += 1
+    }
+    profile
+}
+
+priv fn build_steps_from(
+    choices: Vec<RecipeChoice>,
+    picks: Vec<Option<u64>>,
+    start: i64,
+    prices: Map<str, i64>,
+) -> BuiltSteps fails { std.Overflow } {
+    let steps: Vec<PlanStep> = []
+    let used: Set<i64> = Set.new<i64>()
+    let stock: Map<i64, f64> = Map.new<i64, f64>()
+    let recipe_total: i64 = 0
+    let reuse_total: i64 = 0
+    let covered: i64 = 0
+    let idx: u64 = 0
+    let run_start: i64 = start
+    let run_choice: Option<u64> = .None
+    let run_skills: i64 = 0
+    let total_steps: u64 = picks.len()
+    while idx < total_steps {
+        let pick: Option<u64> = picks.get_cloned(idx) ?? .None
+        let current_skill: i64 = start + idx.to_i64()
+        if pick is .Some(pci) {
+            covered += 1
+            if run_choice is .Some(rci) && rci == pci {
+                run_skills += 1
+            } else {
+                if run_choice is .Some(rci2) {
+                    let step: PlanStep = make_stock_step(mut used, mut stock, choices, rci2, run_start, run_skills, prices)
+                    recipe_total = std.i64.checked_add(recipe_total, step.total)?
+                    reuse_total = std.i64.checked_add(reuse_total, step.reuse_savings)?
+                    steps.push(step)
+                }
+                run_choice = .Some(pci)
+                run_start = current_skill
+                run_skills = 1
+            }
+        } else {
+            if run_choice is .Some(rci3) {
+                let step: PlanStep = make_stock_step(mut used, mut stock, choices, rci3, run_start, run_skills, prices)
+                recipe_total = std.i64.checked_add(recipe_total, step.total)?
+                reuse_total = std.i64.checked_add(reuse_total, step.reuse_savings)?
+                steps.push(step)
+            }
+            run_choice = .None
+            run_skills = 0
+        }
+        idx += 1
+    }
+    if run_choice is .Some(rci4) {
+        let step: PlanStep = make_stock_step(mut used, mut stock, choices, rci4, run_start, run_skills, prices)
+        recipe_total = std.i64.checked_add(recipe_total, step.total)?
+        reuse_total = std.i64.checked_add(reuse_total, step.reuse_savings)?
+        steps.push(step)
+    }
+    BuiltSteps { steps, recipe_total, reuse_total, covered }
+}
+
+priv fn make_stock_step(
+    mut used: Set<i64>,
+    mut stock: Map<i64, f64>,
+    choices: Vec<RecipeChoice>,
+    choice_index: u64,
+    from_skill: i64,
+    skill_levels: i64,
+    prices: Map<str, i64>,
+) -> PlanStep {
+    let .Some(choice) = choices.get_view(choice_index) else {
+        return PlanStep {
+            recipe: "",
+            item_id: .None,
+            from_skill,
+            to_skill: from_skill,
+            crafts: 0.0,
+            craft_cost: 0,
+            recipe_cost: 0,
+            total: 0,
+            reuse_savings: 0,
+        }
+    }
+    let recipe_id: i64 = choice.id
+    let recipe_name: str = choice.name.clone()
+    let item_id: Option<i64> = choice.item_id
+    let product_quantity: i64 = choice.product_quantity
+    let needs_recipe_item: bool = choice.needs_recipe_item
+    let materials: Vec<RecipeMaterial> = choice.materials.clone()
+    let craft_cost: i64 = choice.craft_cost
+    let recipe_cost: i64 = if used.contains(recipe_id) {
+        0
+    } else {
+        let _ = used.insert(recipe_id)
+        choice.teach_cost
+    }
+    let expected_crafts: f64 = 0.0
+    let k: i64 = 0
+    while k < skill_levels {
+        expected_crafts += expected_crafts_for(choice.yellow, choice.grey, from_skill + k)
+        k += 1
+    }
+    let gross_expected: f64 = expected_crafts * craft_cost.to_f64()
+    let effective_expected: f64 = 0.0
+    for m in materials.view_of() {
+        let need: f64 = expected_crafts * m.quantity.to_f64()
+        let free: f64 = 0.0
+        if m.item_id is .Some(id) {
+            if stock.lookup(id) is .Some(have) {
+                if have > 0.0 {
+                    free = if need < have { need } else { have }
+                    stock.insert(id, have - free)
+                }
+            }
+        }
+        let price: i64 = prices.lookup(m.name) ?? 0
+        effective_expected += (need - free) * price.to_f64()
+    }
+    if item_id is .Some(pid) {
+        let produced: f64 = expected_crafts * product_quantity.to_f64()
+        if produced > 0.0 {
+            let prev: f64 = stock.lookup(pid) ?? 0.0
+            stock.insert(pid, prev + produced)
+        }
+    }
+    let crafts_total: i64 = std.f64.ceil(gross_expected).to_i64()
+    let effective_total: i64 = std.f64.ceil(effective_expected).to_i64()
+    let reuse_savings: i64 = if crafts_total > effective_total { crafts_total - effective_total } else { 0 }
+    let step_total: i64 = effective_total + recipe_cost
+    PlanStep {
+        recipe: recipe_name,
+        item_id,
+        product_quantity,
+        needs_recipe_item,
+        materials,
+        from_skill,
+        to_skill: from_skill + skill_levels,
+        crafts: expected_crafts,
+        craft_cost,
+        recipe_cost,
+        total: step_total,
+        reuse_savings,
+    }
+}
+
+/// Whether a profession slug is one of the secondary professions.
+pub fn profession_is_secondary(slug: str) -> bool {
+    let s: str = std.text.ascii_lower_str(slug.trim())
+    s == "cooking" || s == "first-aid" || s == "fishing"
+}
+
+/// Whether a profession slug is leveled by gathering rather than crafting.
+/// Mining is not gathering-only: it levels through smelting recipes.
+pub fn profession_is_gathering(slug: str) -> bool {
+    let s: str = std.text.ascii_lower_str(slug.trim())
+    s == "herbalism" || s == "skinning" || s == "fishing"
+}
+
+/// Rank table (skill gates, character levels, fees) for a profession slug.
+/// Primary ranks are trainer-taught; secondary Expert is a 1g book and
+/// secondary Artisan is a level-35 quest with no trainer fee.
+pub fn profession_ranks(slug: str) -> Vec<RankStep> {
+    if profession_is_secondary(slug) {
+        [
+            RankStep { rank: "Apprentice", at_skill: 1, character_level: 5, cost: 100, source: "trainer" },
+            RankStep { rank: "Journeyman", at_skill: 50, character_level: 10, cost: 500, source: "trainer" },
+            RankStep { rank: "Expert", at_skill: 125, character_level: 20, cost: 10000, source: "book" },
+            RankStep { rank: "Artisan", at_skill: 225, character_level: 35, cost: 0, source: "quest" },
+        ]
+    } else {
+        [
+            RankStep { rank: "Apprentice", at_skill: 1, character_level: 5, cost: 10, source: "trainer" },
+            RankStep { rank: "Journeyman", at_skill: 50, character_level: 10, cost: 500, source: "trainer" },
+            RankStep { rank: "Expert", at_skill: 125, character_level: 20, cost: 5000, source: "trainer" },
+            RankStep { rank: "Artisan", at_skill: 200, character_level: 35, cost: 50000, source: "trainer" },
+        ]
+    }
+}
+
+priv fn rank_cap(rank: str) -> i64 {
+    if rank == "Apprentice" {
+        75
+    } else if rank == "Journeyman" {
+        150
+    } else if rank == "Expert" {
+        225
+    } else {
+        300
+    }
+}
+
+/// Minimum character level required to reach `skill` in a profession.
+pub fn required_character_level_for_skill(slug: str, skill: i64) -> i64 {
+    if skill <= 0 { return 0 }
+    for r in profession_ranks(slug) {
+        if rank_cap(r.rank) >= skill {
+            return r.character_level
+        }
+    }
+    35
+}
+
+/// Highest profession skill cap trainable at `character_level`.
+pub fn max_skill_for_level(slug: str, character_level: i64) -> i64 {
+    let ranks: Vec<RankStep> = profession_ranks(slug)
+    let cap: i64 = 0
+    for r in ranks {
+        if character_level >= r.character_level {
+            cap = rank_cap(r.rank)
+        }
+    }
+    cap
+}
+
+/// Compute the cheapest recipe-based leveling plan for a profession.
+///
+/// Estimate assumptions (the free Umbral API gives only yellow/grey thresholds):
+/// - item-taught recipes are usable from their required skill to grey;
+/// - trainer-taught recipes start `yellow - 30` (approximate orange);
+/// - expected crafts per skill point: orange = 1, yellow/green =
+///   (grey - yellow) / (grey - skill), so failed skill-ups are modelled as
+///   expected crafts (rounded up to whole copper per step);
+/// - recipe purchase cost is paid once and amortised when comparing choices;
+/// - trainer/book/quest rank fees and character-level gates are included.
+pub fn profession_plan_from(recipes: [RecipeEntry], prices: Map<str, i64>, slug: str, character_level: i64, start_skill: i64, target_skill: i64) -> ProfessionPlan fails { std.Overflow } {
+    let cap: i64 = max_skill_for_level(slug, character_level)
+    let max_skill: i64 = if cap <= 0 {
+        0
+    } else if target_skill <= 0 {
+        cap
+    } else if target_skill > cap {
+        cap
+    } else {
+        target_skill
+    }
+    let start: i64 = if start_skill < 1 {
+        1
+    } else if start_skill > max_skill {
+        max_skill
+    } else {
+        start_skill
+    }
+    let ranks: Vec<RankStep> = []
+    let trainer_total: i64 = 0
+    if max_skill > 0 {
+        let previous_cap: i64 = 0
+        for r in move profession_ranks(slug) {
+            let current_cap: i64 = rank_cap(r.rank)
+            let can_reach: bool = max_skill > previous_cap
+            let already_covered: bool = !(start <= 1 || previous_cap >= start)
+            if r.character_level <= character_level && can_reach && !already_covered {
+                trainer_total = std.i64.checked_add(trainer_total, r.cost)?
+                ranks.push(r)
+            }
+            previous_cap = current_cap
+        }
+    }
+    let item_prices: Map<i64, i64> = material_prices_by_item(recipes, prices)
+    let material_ids: Set<i64> = Set.new<i64>()
+    for r in recipes {
+        for m in r.materials.view_of() {
+            if m.item_id is .Some(id) {
+                let _ = material_ids.insert(id)
+            }
+        }
+    }
+    let choices: Vec<RecipeChoice> = []
+    let choice_id: i64 = 0
+    let has_reuse: bool = false
+    for r in recipes {
+        let required: Option<i64> = r.required_skill
+        let yellow: i64 = r.yellow
+        let grey: i64 = if r.grey > max_skill { max_skill } else { r.grey }
+        let start: i64 = if required is .Some(req) {
+            if req < 1 { 1 } else { req }
+        } else {
+            let approx: i64 = yellow - TRAINER_ORANGE_WINDOW
+            if approx < 1 { 1 } else { approx }
+        }
+        if grey > start && max_skill > 1 {
+            let craft_opt: Option<i64> = recipe_material_cost(r.materials.view_of(), prices)?
+            let teach_opt: Option<i64> = if r.needs_recipe_item { recipe_teach_cost(r.teach_items.view_of(), prices) } else { .Some(0) }
+            if craft_opt is .Some(craft_cost) && teach_opt is .Some(teach_cost) {
+                let product_price: Option<i64> = if r.item_id is .Some(pid) { item_prices.lookup(pid) } else { .None }
+                if r.item_id is .Some(pid2) && material_ids.contains(pid2) && product_price is .Some(_) {
+                    has_reuse = true
+                }
+                choices.push(RecipeChoice {
+                    id: choice_id,
+                    name: r.name.clone(),
+                    item_id: r.item_id,
+                    product_quantity: r.product_quantity,
+                    needs_recipe_item: r.needs_recipe_item,
+                    materials: r.materials.clone(),
+                    start,
+                    yellow,
+                    grey,
+                    craft_cost,
+                    teach_cost,
+                    product_price,
+                })
+                choice_id += 1
+            }
+        }
+    }
+
+    // Pick one recipe per skill point. Unpurchased recipes include an
+    // amortised share of their recipe-item cost so an expensive recipe is not
+    // chosen for only a few skill points. When a profession crafts items that
+    // later recipes use, rerun selection with leftover stock and a lookahead
+    // demand profile so byproducts (including failed skill-up crafts) are
+    // valued instead of blindly buying those reagents.
+    let no_profile: Vec<Vec<ItemDemand>> = []
+    let baseline_picks: Vec<Option<u64>> = select_picks(choices, start, max_skill, no_profile, prices, false)
+    let built: BuiltSteps = build_steps_from(choices, baseline_picks, start, prices)?
+    if has_reuse {
+        let profile: Vec<Vec<ItemDemand>> = demand_profile_from(choices, baseline_picks, start)
+        let passes: i64 = 0
+        while passes < 2 {
+            let picks: Vec<Option<u64>> = select_picks(choices, start, max_skill, profile, prices, true)
+            let candidate: BuiltSteps = build_steps_from(choices, picks, start, prices)?
+            if candidate.recipe_total < built.recipe_total {
+                built = candidate
+            }
+            profile = demand_profile_from(choices, picks, start)
+            passes += 1
+        }
+    }
+    let steps: Vec<PlanStep> = built.steps
+    let recipe_total: i64 = built.recipe_total
+    let reuse_total: i64 = built.reuse_total
+    let covered: i64 = built.covered
+
+    let total: i64 = std.i64.checked_add(trainer_total, recipe_total)?
+    let required_level: i64 = required_character_level_for_skill(slug, max_skill)
+    ProfessionPlan {
+        steps,
+        ranks,
+        trainer_total,
+        recipe_total,
+        total,
+        covered,
+        start_skill: start,
+        max_skill,
+        character_level,
+        required_character_level: required_level,
+        reuse_total,
+    }
+}
+
+/// Build a listing row from one computed recipe plan.
+priv fn plan_listing_cost(name: str, ruleset: str, faction: str, plan: ProfessionPlan, target_skill: i64) -> ProfessionCost {
+    let slots: i64 = plan.max_skill - plan.start_skill
+    let note: str = if plan.max_skill <= 0 {
+        "character level 5 required"
+    } else if plan.covered == 0 {
+        "no recipe path"
+    } else if plan.covered < slots {
+        "partial"
+    } else if target_skill <= 0 && plan.max_skill < MAX_SKILL {
+        "capped at skill ${plan.max_skill}"
+    } else {
+        ""
+    }
+    ProfessionCost {
+        name: name.clone(),
+        ruleset: ruleset.clone(),
+        faction: faction.clone(),
+        cheapest: if plan.covered == 0 { .None } else { .Some(plan.total) },
+        note,
+    }
+}
+
+/// Seed-model cheapest cost for the first matching profession in memory.
+priv fn cheapest_cost_in_data(professions: [ProfessionData], prof_name: str, ruleset: str, faction: str, character_level: i64, from_skill: i64, target_skill: i64, prices: Map<str, i64>) -> Option<i64> fails { std.Overflow } {
+    let want_ruleset: str = canonical_ruleset(ruleset)
+    let want_faction: str = canonical_faction(faction)
+    for p in professions {
+        if !std.text.eq_ignore_ascii_case(p.name, prof_name) { continue }
+        let ruleset_ok: bool = want_ruleset == "all"
+            || std.text.eq_ignore_ascii_case(p.ruleset, "all")
+            || std.text.eq_ignore_ascii_case(p.ruleset, want_ruleset)
+        let faction_ok: bool = want_faction == "all"
+            || std.text.eq_ignore_ascii_case(p.faction, "all")
+            || std.text.eq_ignore_ascii_case(p.faction, want_faction)
+        if !ruleset_ok || !faction_ok { continue }
+        if p.skills.len() > 0 {
+            return .Some(profession_cost_from(p.skills.view_of(), prices)?)
+        }
+        if profession_is_gathering(p.slug) { return .None }
+        let plan: ProfessionPlan = profession_plan_from(p.recipes.view_of(), prices, p.slug, character_level, from_skill, target_skill)?
+        if plan.covered == 0 { return .None }
+        return .Some(plan.total)
+    }
+    .None
+}
+
+/// Compute the cheapest cost for every profession from in-memory snapshot data
+/// for the `[from_skill, target_skill]` range (`target_skill` 0 = highest rank available).
+pub fn profession_costs_from(professions: [ProfessionData], prices: Map<str, i64>, ruleset: str, faction: str, character_level: i64, from_skill: i64, target_skill: i64) -> Vec<ProfessionCost> fails { std.Overflow } {
+    let out: Vec<ProfessionCost> = []
+    for p in professions {
+        if !profession_filter_matches(p.ruleset, p.faction, ruleset, faction) { continue }
+        if p.skills.len() > 0 {
+            let seed_cost: Option<i64> = cheapest_cost_in_data(professions, p.name, ruleset, faction, character_level, from_skill, target_skill, prices)?
+            out.push(ProfessionCost {
+                name: p.name.clone(),
+                ruleset: p.ruleset.clone(),
+                faction: p.faction.clone(),
+                cheapest: seed_cost,
+                note: "",
+            })
+        } else if profession_is_gathering(p.slug) {
+            out.push(ProfessionCost {
+                name: p.name.clone(),
+                ruleset: p.ruleset.clone(),
+                faction: p.faction.clone(),
+                cheapest: .None,
+                note: "gathering (not costed)",
+            })
+        } else {
+            let plan: ProfessionPlan = profession_plan_from(p.recipes.view_of(), prices, p.slug, character_level, from_skill, target_skill)?
+            out.push(plan_listing_cost(p.name, p.ruleset, p.faction, plan, target_skill))
+        }
+    }
+    out
+}
+
+pub fn format_listing(rows: [ProfessionCost]) -> str {
+    if rows.len() == 0 {
+        return "No professions match the selected ruleset/faction.\n"
+    }
+    let name_width: u64 = "Profession".len()
+    let ruleset_width: u64 = "Ruleset".len()
+    let faction_width: u64 = "Faction".len()
+    let cost_width: u64 = "Cheapest (est.)".len()
+    for row in rows {
+        if row.name.len() > name_width { name_width = row.name.len() }
+        if row.ruleset.len() > ruleset_width { ruleset_width = row.ruleset.len() }
+        if row.faction.len() > faction_width { faction_width = row.faction.len() }
+        let cell: str = listing_cost_cell(row)
+        if cell.len() > cost_width { cost_width = cell.len() }
+    }
+    let out: str = ""
+    out.push(pad_right("Profession", name_width))
+    out.push("  ")
+    out.push(pad_right("Ruleset", ruleset_width))
+    out.push("  ")
+    out.push(pad_right("Faction", faction_width))
+    out.push("  ")
+    out.push(pad_right("Cheapest (est.)", cost_width))
+    out.push("\n")
+    for row in rows {
+        out.push(pad_right(row.name, name_width))
+        out.push("  ")
+        out.push(pad_right(row.ruleset, ruleset_width))
+        out.push("  ")
+        out.push(pad_right(row.faction, faction_width))
+        out.push("  ")
+        out.push(listing_cost_cell(row))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn listing_cost_cell(row: ProfessionCost) -> str {
+    if row.cheapest is .Some(cost) {
+        if row.note.is_empty() {
+            format_currency(cost)
+        } else {
+            "${format_currency(cost)} (${row.note})"
+        }
+    } else if row.note.is_empty() {
+        "-"
+    } else {
+        row.note.clone()
+    }
+}
+
+/// Format a copper amount as gold/silver/copper.
+pub fn format_currency(amount: i64) -> str {
+    if amount < 0 { return "${amount}c" }
+    let gold: i64 = amount / 10000
+    let remainder: i64 = amount % 10000
+    let silver: i64 = remainder / 100
+    let copper: i64 = remainder % 100
+    if gold > 0 {
+        "${gold}g ${silver}s ${copper}c"
+    } else if silver > 0 {
+        "${silver}s ${copper}c"
+    } else {
+        "${copper}c"
+    }
+}
+
+/// Render expected crafts with one decimal place (whole numbers stay plain).
+pub fn format_crafts(value: f64) -> str {
+    let tenths: i64 = std.f64.round(value * 10.0).to_i64()
+    let whole: i64 = tenths / 10
+    let frac: i64 = tenths % 10
+    if frac == 0 { "${whole}" } else { "${whole}.${frac}" }
+}
+
+/// Render a detailed recipe leveling plan with rank requirements and fees.
+pub fn format_plan(name: str, plan: ProfessionPlan, ruleset: str, faction: str) -> str {
+    let out: str = ""
+    out.push("Leveling plan for ${name} (${ruleset}/${faction}):\n")
+    if plan.max_skill <= 0 {
+        out.push("  Character level 5 is required to learn this profession.\n")
+    } else {
+        out.push("Skill range: ${plan.start_skill} -> ${plan.max_skill}\n")
+        out.push("Minimum character level: ${plan.required_character_level}\n")
+        out.push("Rank requirements:\n")
+        for rank in plan.ranks {
+            out.push("  ${rank.rank} at skill ${rank.at_skill} (character level ${rank.character_level}): ")
+            out.push("${format_currency(rank.cost)} [${rank.source}]\n")
+        }
+        out.push("Recipe steps (expected crafts include failed skill-ups):\n")
+        if plan.steps.len() == 0 {
+            out.push("  No recipe path available with the current AH prices.\n")
+        }
+        for step in plan.steps {
+            out.push("  ${step.from_skill}-${step.to_skill}: ${step.recipe} ~${format_crafts(step.crafts)} crafts @ ${format_currency(step.craft_cost)}/craft")
+            if step.reuse_savings > 0 {
+                out.push(" - leftovers ${format_currency(step.reuse_savings)}")
+            }
+            if step.recipe_cost > 0 {
+                out.push(" + recipe ${format_currency(step.recipe_cost)}")
+            }
+            out.push(" = ${format_currency(step.total)}\n")
+        }
+        if plan.covered > 0 {
+            out.push("Total (expected): ${format_currency(plan.total)}")
+            out.push(" (trainer/book/quest ${format_currency(plan.trainer_total)} + recipes ${format_currency(plan.recipe_total)})")
+            if plan.reuse_total > 0 {
+                out.push("; leftovers saved ${format_currency(plan.reuse_total)}")
+            }
+            out.push(", covering ${plan.covered}/${plan.max_skill - plan.start_skill} skill levels\n")
+        }
+    }
+    out.push("Estimate: expected crafts use orange=100% and yellow/green chance=(grey-skill)/(grey-yellow); trainer recipe orange is approximated as yellow-30; crafted products left over from earlier steps cover later reagents, so recipe choice also credits products the remaining plan needs; per-step cost rounded up to copper; AH prices from Umbral Market.\n")
+    out.push("Prices: ${UMBRAL_CREDIT}\n")
+    out
+}
+
+priv fn pad_right(text: str, width: u64) -> str {
+    let out: str = text.clone()
+    let pad: u64 = 0
+    if text.len() < width { pad = width - text.len() }
+    let i: u64 = 0
+    while i < pad {
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+priv fn check_name(kind: str, value: str) fails { InvalidInput } {
+    if value.trim().is_empty() {
+        fail InvalidInput { message: "no ${kind} name provided" }
+    }
+}
+
+priv fn say(text: str) -> Result<(), str> needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        .Ok(())
+    } catch {
+        e => .Err("cannot write output: ${e}"),
+    }
+}
+
+priv fn report(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${APP_NAME}: ${message}")
+}
+
+/// Command-line options.
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(long: "ruleset", default: "rp", help: "WoW Forever ruleset (rp, pve/normal, pvp, rppvp), or 'all'")
+    priv ruleset: str,
+    @cli.Command(long: "faction", default: "alliance", help: "Faction (alliance, horde, neutral), or 'all'")
+    priv faction: str,
+    @cli.Command(long: "region", default: "eu", help: "Umbral Market region (eu or us)")
+    priv api_region: str,
+    @cli.Command(long: "character-level", default: "60", help: "Character level for trainer rank availability (default 60)")
+    priv character_level: i64,
+    @cli.Command(long: "sync", help: "Fetch real WoW Forever recipes and AH prices from Umbral Market")
+    priv sync: bool,
+    @cli.Command(long: "refresh-prices", help: "Refresh only AH prices from Umbral Market for the selected ruleset/faction")
+    priv refresh_prices: bool,
+    @cli.Command(long: "seed", help: "Import a custom seed JSON file into web/data.json")
+    priv seed: Option<str>,
+    @cli.Command(long: "ah-file", help: "Import AH material prices from a local JSON file")
+    priv ah_file: Option<str>,
+    @cli.Command(long: "ah-url", help: "Fetch custom AH material prices from an HTTP(S) JSON endpoint")
+    priv ah_url: Option<str>,
+    @cli.Command(long: "list", help: "Print the cheapest cost for each matching profession")
+    priv list: bool,
+    @cli.Command(long: "plan", help: "Print the detailed leveling plan for one profession")
+    priv plan: Option<str>,
+    @cli.Command(long: "from-skill", default: "1", help: "Starting profession skill for --plan (default 1)")
+    priv from_skill: i64,
+    @cli.Command(long: "to-skill", help: "Target profession skill for --plan (default: highest rank available)")
+    priv to_skill: Option<i64>,
+    @cli.Command(long: "export-web", help: "Write a JSON catalog + price snapshot for the web interface")
+    priv export_web: Option<str>,
+}
+
+priv fn sync_from_umbral(c: Cli, mut snapshot: Snapshot, include_catalog: bool, now: str) -> Result<(), str> needs { std.sys.Host } {
+    let fetched: Result<SyncPayload, str> = provide {
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        try {
+            .Ok(fetch_umbral_payload(c.api_region, c.ruleset, c.faction, include_catalog)?)
+        } catch {
+            InvalidInput { message } => .Err(message),
+            std.json.Bad { at, .. } => .Err("Umbral Market returned invalid JSON (byte ${at})"),
+            e => .Err("Umbral Market request failed: ${e}"),
+        }
+    }
+    let payload: SyncPayload = match fetched {
+        .Ok(p) => p,
+        .Err(message) => return .Err(message),
+    }
+    if include_catalog {
+        let recipe_count: u64 = sync_umbral_catalog(mut snapshot, payload.recipes, payload.items.clone())
+        snapshot.catalog_updated_at = now.clone()
+        say("Synced ${recipe_count} recipes from Umbral Market (${payload.api_region}, set ${payload.set})\n")?
+    }
+    let price_count: u64 = try {
+        sync_umbral_prices(mut snapshot, payload.items, payload.ruleset, payload.faction, now)?
+    } catch {
+        InvalidInput { message } => return .Err("AH prices: ${message}"),
+    }
+    say("Refreshed ${price_count} AH prices for ${payload.ruleset}/${payload.faction} (${payload.api_region}, set ${payload.set})\n")?
+    .Ok(())
+}
+
+priv fn execute(c: Cli) -> Result<(), str> needs { std.sys.Host } {
+    let snapshot: Snapshot = try {
+        load_store(STORE_FILE)?
+    } catch {
+        std.json.Bad { at, .. } => return .Err("store '${STORE_FILE}' is not valid JSON (byte ${at})"),
+        std.Malformed { .. } => return .Err("store '${STORE_FILE}' is not valid UTF-8"),
+        std.sys.IoError { .. } => return .Err("cannot read store '${STORE_FILE}'"),
+    }
+    let now_ts: std.time.Timestamp = std.sys.Clock.wall()
+    let now: str = std.time.format_rfc3339(now_ts)
+    let dirty: bool = false
+
+    if c.sync {
+        sync_from_umbral(c, mut snapshot, true, now)?
+        dirty = true
+    }
+    if c.refresh_prices {
+        sync_from_umbral(c, mut snapshot, false, now)?
+        dirty = true
+    }
+
+    if c.seed is .Some(seed_path) {
+        let text: str = try { std.sys.Fs.read_text(seed_path)? } catch {
+            std.sys.IoError { .. } => return .Err("cannot read seed file '${seed_path}'"),
+            std.Malformed { .. } => return .Err("seed file '${seed_path}' is not valid UTF-8"),
+        }
+        let seed: Seed = try { std.json.decode<Seed>(text)? } catch {
+            b => return .Err("seed file '${seed_path}' is not valid JSON (byte ${b.at})"),
+        }
+        let seeded: u64 = try { import_seed(mut snapshot, seed)? } catch {
+            InvalidInput { message } => return .Err("seed file '${seed_path}': ${message}"),
+        }
+        say("Seeded ${seeded} professions from '${seed_path}'\n")?
+        dirty = true
+    }
+
+    if c.ah_file is .Some(ah_path) {
+        let text: str = try { std.sys.Fs.read_text(ah_path)? } catch {
+            std.sys.IoError { .. } => return .Err("cannot read AH price file '${ah_path}'"),
+            std.Malformed { .. } => return .Err("AH price file '${ah_path}' is not valid UTF-8"),
+        }
+        let prices: Vec<AhPrice> = try { parse_ah_prices(text)? } catch {
+            b => return .Err("AH price file '${ah_path}' is not valid JSON (byte ${b.at})"),
+        }
+        let loaded: u64 = try { upsert_ah_prices(mut snapshot, prices.view_of(), c.ruleset, c.faction, now)? } catch {
+            InvalidInput { message } => return .Err("AH price file '${ah_path}': ${message}"),
+        }
+        say("Loaded ${loaded} AH prices from '${ah_path}'\n")?
+        dirty = true
+    }
+
+    if c.ah_url is .Some(url) {
+        let fetched: Result<Vec<AhPrice>, str> = provide {
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            try {
+                .Ok(fetch_ah_prices(url)?)
+            } catch {
+                e => .Err("cannot fetch AH prices from '${url}': ${e}"),
+            }
+        }
+        let prices: Vec<AhPrice> = match fetched {
+            .Ok(p) => p,
+            .Err(message) => return .Err(message),
+        }
+        let loaded: u64 = try { upsert_ah_prices(mut snapshot, prices.view_of(), c.ruleset, c.faction, now)? } catch {
+            InvalidInput { message } => return .Err("AH prices from '${url}': ${message}"),
+        }
+        say("Loaded ${loaded} AH prices from '${url}'\n")?
+        dirty = true
+    }
+
+    if c.export_web is .Some(export_path) {
+        snapshot.generated_at = now.clone()
+        let encoded: str = std.json.encode(snapshot)
+        try { std.sys.write_text(export_path, encoded)? } catch {
+            std.sys.IoError { .. } => return .Err("cannot write web snapshot '${export_path}'"),
+        }
+        say("Exported web snapshot to '${export_path}'\n")?
+    }
+
+    // --list and --plan automatically refresh stale caches.
+    if !(c.sync || c.refresh_prices || c.seed is .Some(_) || c.ah_file is .Some(_) || c.ah_url is .Some(_)) && (c.list || c.plan is .Some(_)) {
+        let want_ruleset: str = canonical_ruleset(c.ruleset)
+        let want_faction: str = canonical_faction(c.faction)
+        if !(want_ruleset == "all" || want_faction == "all" || want_ruleset.is_empty() || want_faction.is_empty()) {
+            if !catalog_is_fresh(snapshot, now_ts) {
+                say("Recipe cache missing or older than 24h; syncing recipes and AH prices from Umbral Market...\n")?
+                sync_from_umbral(c, mut snapshot, true, now)?
+                dirty = true
+            } else if !prices_are_fresh(snapshot, c.ruleset, c.faction, now_ts) {
+                say("AH prices missing or older than 1h; refreshing from Umbral Market...\n")?
+                sync_from_umbral(c, mut snapshot, false, now)?
+                dirty = true
+            }
+        }
+    }
+
+    if dirty {
+        snapshot.generated_at = now.clone()
+        try { save_store(STORE_FILE, snapshot)? } catch {
+            std.sys.IoError { .. } => return .Err("cannot write store '${STORE_FILE}'"),
+        }
+    }
+
+    let stats: CacheStats = load_stats(snapshot, c.ruleset, c.faction)
+    let display_ruleset: str = canonical_ruleset(c.ruleset)
+    let display_faction: str = canonical_faction(c.faction)
+
+    let summary: str = "=== WoW Price-Checker Cache ===\n"
+    summary.push("Ruleset       : ${display_ruleset}\n")
+    summary.push("Faction       : ${display_faction}\n")
+    summary.push("Professions   : ${stats.professions} matching (${stats.total_professions} total)\n")
+    if stats.skills > 0 {
+        summary.push("Seed skills   : ${stats.skills}\n")
+    }
+    summary.push("Recipes       : ${stats.patterns}\n")
+    summary.push("Materials     : ${stats.materials}\n")
+    summary.push("AH prices     : ${stats.ah_prices}\n")
+    if stats.ah_prices > 0 {
+        summary.push("Last AH update: ${stats.latest_update}\n")
+    }
+    if stats.skills > 0 {
+        summary.push("Training sum  : ${format_currency(stats.training_total)}\n")
+    }
+    summary.push("Prices        : ${UMBRAL_CREDIT}\n")
+    say(summary)?
+
+    if c.list {
+        let listing: Vec<ProfessionCost> = try {
+            listing_for_snapshot(snapshot, c.ruleset, c.faction, c.character_level)?
+        } catch {
+            std.Overflow { .. } => return .Err("cost calculation overflowed"),
+        }
+        say(format_listing(listing.view_of()))?
+    }
+
+    if c.plan is .Some(plan_name) {
+        let found_index: Option<u64> = snapshot_profession_index(snapshot, plan_name, c.ruleset, c.faction)
+        let .Some(idx) = found_index else {
+            return .Err("no profession named '${plan_name}' for ruleset '${display_ruleset}' and faction '${display_faction}'")
+        }
+        let found: Option<ProfessionData> = snapshot.professions.get_cloned(idx)
+        let .Some(prof) = found else {
+            return .Err("cannot read profession '${plan_name}'")
+        }
+        if prof.skills.len() > 0 {
+            return .Err("profession '${prof.name}' uses seed skill data; run --sync for a recipe plan")
+        }
+        if profession_is_gathering(prof.slug) {
+            say("Profession '${prof.name}' is a gathering profession; it is leveled by gathering, not by crafting recipes.\n")?
+            return .Ok(())
+        }
+        if c.from_skill < 1 || c.from_skill >= MAX_SKILL {
+            return .Err("--from-skill must be between 1 and 299")
+        }
+        let requested_target: i64 = if c.to_skill is .Some(t) { t } else { 0 }
+        if requested_target != 0 {
+            if requested_target <= c.from_skill || requested_target > MAX_SKILL {
+                return .Err("--to-skill must be greater than --from-skill and at most 300")
+            }
+        }
+        let prices: Map<str, i64> = price_map_for(snapshot, c.ruleset, c.faction)
+        let plan_result: Result<ProfessionPlan, str> = try {
+            .Ok(profession_plan_from(prof.recipes.view_of(), prices, prof.slug, c.character_level, c.from_skill, requested_target)?)
+        } catch {
+            std.Overflow { .. } => .Err("cost calculation overflowed"),
+        }
+        let plan: ProfessionPlan = match plan_result {
+            .Ok(p) => p,
+            .Err(message) => return .Err(message),
+        }
+        say(format_plan(prof.name, plan, display_ruleset, display_faction))?
+    }
+
+    .Ok(())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let c: Cli = try { cli.parse_versioned<Cli>(APP_NAME, VERSION, args)? } catch {
+            u => return cli.report(move u),
+        }
+        match execute(c) {
+            .Ok(()) => 0,
+            .Err(message) => {
+                report(message)
+                1
+            },
+        }
+    }
+}

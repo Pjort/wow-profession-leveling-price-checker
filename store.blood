@@ -1,0 +1,556 @@
+/// Single JSON snapshot store shared by the CLI, the native tests and the
+/// WebAssembly web planner. No SQLite: the snapshot is the one source of truth.
+namespace wow_price_checker
+
+/// Load the JSON snapshot; a missing file is an empty snapshot.
+pub fn load_store(path: str) -> Snapshot needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.sys.Fs.exists(path)? {
+        return Snapshot {}
+    }
+    let text: str = std.sys.Fs.read_text(path)?
+    std.json.decode<Snapshot>(text)?
+}
+
+/// Persist the JSON snapshot.
+pub fn save_store(path: str, snapshot: Snapshot) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let encoded: str = std.json.encode(snapshot)
+    std.sys.write_text(path, encoded)?
+}
+
+/// Compute every matching profession's cost from the in-memory snapshot.
+pub fn listing_for_snapshot(snapshot: Snapshot, ruleset: str, faction: str, character_level: i64) -> Vec<ProfessionCost> fails { std.Overflow } {
+    let prices: Map<str, i64> = price_map_for(snapshot, ruleset, faction)
+    profession_costs_from(snapshot.professions.view_of(), prices, ruleset, faction, character_level, 1, 0)?
+}
+
+priv fn same_market(m: MarketSnapshot, ruleset: str, faction: str) -> bool {
+    std.text.eq_ignore_ascii_case(m.ruleset, ruleset) && std.text.eq_ignore_ascii_case(m.faction, faction)
+}
+
+pub fn market_index(snapshot: Snapshot, ruleset: str, faction: str) -> Option<u64> {
+    let want_ruleset: str = canonical_ruleset(ruleset)
+    let want_faction: str = canonical_faction(faction)
+    let i: u64 = 0
+    while i < snapshot.markets.len() {
+        if snapshot.markets.get_view(i) is .Some(m) {
+            if same_market(m, want_ruleset, want_faction) {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Prices for one canonical ruleset/faction market keyed by material name.
+pub fn price_map_for(snapshot: Snapshot, ruleset: str, faction: str) -> Map<str, i64> {
+    let want_ruleset: str = canonical_ruleset(ruleset)
+    let want_faction: str = canonical_faction(faction)
+    let map: Map<str, i64> = Map.new<str, i64>()
+    let i: u64 = 0
+    while i < snapshot.markets.len() {
+        if snapshot.markets.get_view(i) is .Some(m) {
+            if same_market(m, want_ruleset, want_faction) {
+                for p in m.prices {
+                    map.insert(p.name.clone(), p.price)
+                }
+                return map
+            }
+        }
+        i += 1
+    }
+    map
+}
+
+/// Replace the selected market's AH prices with the Umbral item snapshot.
+pub fn sync_umbral_prices(mut snapshot: Snapshot, items: ItemsSnapshot, ruleset: str, faction: str, now: str) -> u64 fails { InvalidInput } {
+    let canon_ruleset: str = canonical_ruleset(ruleset)
+    let canon_faction: str = canonical_faction(faction)
+    if canon_ruleset.is_empty() || canon_faction.is_empty() {
+        fail InvalidInput { message: "ruleset and faction must not be empty" }
+    }
+    let prices: Vec<NamedPrice> = []
+    for item_id in items.items.keys_view() {
+        let price_opt: Option<i64> = item_price(items, item_id)
+        let name_opt: Option<str> = item_name(items, item_id)
+        if price_opt is .Some(price) && name_opt is .Some(name) {
+            prices.push(NamedPrice { name, price })
+        }
+    }
+    let count: u64 = prices.len()
+    let replacement: MarketSnapshot = MarketSnapshot {
+        ruleset: canon_ruleset.clone(),
+        faction: canon_faction.clone(),
+        updated_at: now.clone(),
+        prices,
+    }
+    let out: Vec<MarketSnapshot> = []
+    let replaced: bool = false
+    for m in snapshot.markets {
+        if !replaced && same_market(m, canon_ruleset, canon_faction) {
+            out.push(replacement.clone())
+            replaced = true
+        } else {
+            out.push(m.clone())
+        }
+    }
+    if !replaced {
+        out.push(replacement)
+    }
+    snapshot.markets = out
+    count
+}
+
+priv fn later_stamp(current: str, candidate: str) -> str {
+    if current.is_empty() { return candidate.clone() }
+    if candidate.is_empty() { return current.clone() }
+    let a: Option<std.time.Timestamp> = try {
+        .Some(std.time.parse_rfc3339(current)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let b: Option<std.time.Timestamp> = try {
+        .Some(std.time.parse_rfc3339(candidate)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match (a, b) {
+        (.Some(ta), .Some(tb)) => {
+            if std.time.between(ta, tb) > std.time.seconds(0) { candidate.clone() } else { current.clone() }
+        },
+        _ => candidate.clone(),
+    }
+}
+
+/// Upsert custom/offline price rows into a canonical ruleset/faction market.
+/// An empty `updated_at` is stamped with `now`.
+pub fn upsert_ah_prices(mut snapshot: Snapshot, prices: [AhPrice], ruleset: str, faction: str, now: str) -> u64 fails { InvalidInput } {
+    let canon_ruleset: str = canonical_ruleset(ruleset)
+    let canon_faction: str = canonical_faction(faction)
+    if canon_ruleset.is_empty() || canon_faction.is_empty() {
+        fail InvalidInput { message: "ruleset and faction must not be empty" }
+    }
+    let validated: Vec<NamedPrice> = []
+    let stamp: str = ""
+    for p in prices {
+        check_name("material price", p.name)?
+        if p.price < 0 {
+            fail InvalidInput { message: "material '${p.name}' has a negative price" }
+        }
+        if p.updated_at.trim().is_empty() {
+            stamp = later_stamp(stamp, now)
+        } else {
+            stamp = later_stamp(stamp, p.updated_at)
+        }
+        validated.push(NamedPrice { name: p.name.clone(), price: p.price })
+    }
+    let existing_prices: Vec<NamedPrice> = []
+    let existing_stamp: str = ""
+    let idx_opt: Option<u64> = market_index(snapshot, canon_ruleset, canon_faction)
+    if idx_opt is .Some(idx) {
+        if snapshot.markets.get_view(idx) is .Some(m) {
+            existing_stamp = m.updated_at.clone()
+            for p in m.prices {
+                existing_prices.push(p.clone())
+            }
+        }
+    }
+    let known: Map<str, i64> = Map.new<str, i64>()
+    for p in existing_prices {
+        known.insert(p.name.clone(), p.price)
+    }
+    for p in validated {
+        known.insert(p.name.clone(), p.price)
+    }
+    let existing_names: Set<str> = Set.new<str>()
+    let merged: Vec<NamedPrice> = []
+    for p in existing_prices {
+        existing_names.insert(p.name.clone())
+        if known.lookup(p.name.clone()) is .Some(price) {
+            merged.push(NamedPrice { name: p.name.clone(), price })
+        }
+    }
+    let added_names: Set<str> = Set.new<str>()
+    for p in validated {
+        if !existing_names.contains(p.name.clone()) && !added_names.contains(p.name.clone()) {
+            added_names.insert(p.name.clone())
+            merged.push(NamedPrice { name: p.name.clone(), price: p.price })
+        }
+    }
+    let final_stamp: str = later_stamp(existing_stamp, stamp)
+    let replacement: MarketSnapshot = MarketSnapshot {
+        ruleset: canon_ruleset.clone(),
+        faction: canon_faction.clone(),
+        updated_at: final_stamp,
+        prices: merged,
+    }
+    let out: Vec<MarketSnapshot> = []
+    let replaced: bool = false
+    for m in snapshot.markets {
+        if !replaced && same_market(m, canon_ruleset, canon_faction) {
+            out.push(replacement.clone())
+            replaced = true
+        } else {
+            out.push(m.clone())
+        }
+    }
+    if !replaced {
+        out.push(replacement)
+    }
+    snapshot.markets = out
+    prices.len()
+}
+
+priv struct CatalogBuild {
+    priv slug: str,
+    priv name: str,
+    priv recipes: Vec<RecipeEntry>,
+}
+
+priv fn find_catalog_build(builds: [CatalogBuild], slug: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < builds.len() {
+        if builds[i].slug == slug {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Import/update the real professions and recipes from an Umbral `/recipes`
+/// document, replacing each profession's recipes. Returns the recipe count.
+pub fn sync_umbral_catalog(mut snapshot: Snapshot, doc: RecipeDoc, items: ItemsSnapshot) -> u64 {
+    let builds: Vec<CatalogBuild> = []
+    let recipe_count: u64 = 0
+    for rec in doc.recipes {
+        if rec.name.trim().is_empty() || rec.profession.trim().is_empty() {
+            continue
+        }
+        if rec.yellow is .None || rec.grey is .None {
+            continue
+        }
+        let prof_slug: str = canonical_ruleset(rec.profession)
+        let display_opt: Option<str> = doc.professions.lookup(prof_slug.clone())
+        let display: str = if display_opt is .Some(n) { n } else { rec.profession.clone() }
+        let found: Option<u64> = find_catalog_build(builds.view_of(), prof_slug)
+        let build_index: u64 = if found is .Some(idx) {
+            idx
+        } else {
+            builds.push(CatalogBuild { slug: prof_slug.clone(), name: display, recipes: [] })
+            builds.len() - 1
+        }
+
+        let reagents_ok: bool = true
+        for pair in rec.reagents {
+            if pair.len() != 2 {
+                reagents_ok = false
+            } else if pair[1] <= 0 || item_name(items, pair[0]) is .None {
+                reagents_ok = false
+            }
+        }
+        if !reagents_ok {
+            continue
+        }
+        let product_qty: i64 = if rec.qty is .Some(q) && q > 0 { q } else { 1 }
+        let materials_qty: Map<str, i64> = Map.new<str, i64>()
+        let materials_id: Map<str, Option<i64>> = Map.new<str, Option<i64>>()
+        for pair in rec.reagents {
+            if item_name(items, pair[0]) is .Some(reagent_name) {
+                let prev_qty: i64 = materials_qty.lookup(reagent_name.clone()) ?? 0
+                materials_qty.insert(reagent_name.clone(), prev_qty + pair[1])
+                if materials_id.lookup(reagent_name.clone()) is .None {
+                    materials_id.insert(reagent_name.clone(), .Some(pair[0]))
+                }
+            }
+        }
+        let materials: Vec<RecipeMaterial> = []
+        for name in materials_qty.keys_view() {
+            let qty: i64 = materials_qty.lookup(name.clone()) ?? 0
+            let item_id_opt: Option<i64> = materials_id.lookup(name.clone()) ?? .None
+            materials.push(RecipeMaterial { name: name.clone(), item_id: item_id_opt, quantity: qty })
+        }
+        let teach_items: Vec<str> = []
+        let teach_seen: Set<str> = Set.new<str>()
+        if rec.taught_by.len() > 0 {
+            for teach_id in rec.taught_by {
+                if item_name(items, teach_id) is .Some(teach_name) {
+                    if teach_seen.insert(teach_name.clone()) {
+                        teach_items.push(teach_name)
+                    }
+                }
+            }
+        }
+        let entry: RecipeEntry = RecipeEntry {
+            name: rec.name.clone(),
+            item_id: rec.product,
+            product_quantity: product_qty,
+            required_skill: rec.skill,
+            yellow: rec.yellow ?? 0i64,
+            grey: rec.grey ?? 0i64,
+            needs_recipe_item: rec.taught_by.len() > 0,
+            materials,
+            teach_items,
+        }
+        if builds.get_view(build_index) is .Some(b) {
+            // Mutate the build in place through its field.
+            let target: Vec<RecipeEntry> = b.recipes.clone()
+            target.push(entry)
+            let updated: CatalogBuild = CatalogBuild { slug: b.slug.clone(), name: b.name.clone(), recipes: target }
+            builds[build_index] = updated
+        }
+        recipe_count += 1
+    }
+
+    let handled: Set<str> = Set.new<str>()
+    let out_profs: Vec<ProfessionData> = []
+    for p in snapshot.professions {
+        let matched: Option<u64> = if std.text.eq_ignore_ascii_case(p.ruleset, "all") && std.text.eq_ignore_ascii_case(p.faction, "all") {
+            find_catalog_build(builds.view_of(), p.slug)
+        } else {
+            .None
+        }
+        if matched is .Some(idx) {
+            if builds.get_view(idx) is .Some(b) {
+                handled.insert(b.slug.clone())
+                out_profs.push(ProfessionData {
+                    name: b.name.clone(),
+                    ruleset: p.ruleset.clone(),
+                    faction: p.faction.clone(),
+                    slug: p.slug.clone(),
+                    recipes: b.recipes.clone(),
+                    skills: p.skills.clone(),
+                })
+                continue
+            }
+        }
+        out_profs.push(p.clone())
+    }
+    for b in builds {
+        if !handled.contains(b.slug.clone()) {
+            out_profs.push(ProfessionData {
+                name: b.name.clone(),
+                ruleset: "all",
+                faction: "all",
+                slug: b.slug.clone(),
+                recipes: b.recipes.clone(),
+                skills: [],
+            })
+        }
+    }
+    snapshot.professions = out_profs
+    recipe_count
+}
+
+priv fn validate_seed(seed: Seed) fails { InvalidInput } {
+    for prof in seed.professions {
+        check_name("profession", prof.name)?
+        let ruleset: str = canonical_ruleset(prof.ruleset)
+        let faction: str = canonical_faction(prof.faction)
+        if ruleset.is_empty() {
+            fail InvalidInput { message: "profession '${prof.name}' has an empty ruleset" }
+        }
+        if faction.is_empty() {
+            fail InvalidInput { message: "profession '${prof.name}' has an empty faction" }
+        }
+        for skill in prof.skills {
+            check_name("skill", skill.name)?
+            if skill.training_cost < 0 {
+                fail InvalidInput { message: "skill '${skill.name}' has a negative training_cost" }
+            }
+            if skill.pattern is .Some(pattern) {
+                check_name("pattern", pattern.name)?
+                if pattern.cost < 0 {
+                    fail InvalidInput { message: "pattern '${pattern.name}' has a negative cost" }
+                }
+                for mat in pattern.materials {
+                    check_name("material", mat.name)?
+                    if mat.quantity <= 0 {
+                        fail InvalidInput { message: "material '${mat.name}' has a non-positive quantity" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Merge seed professions/skills into the snapshot. Validation fails before the
+/// caller saves, keeping the JSON file atomic.
+pub fn import_seed(mut snapshot: Snapshot, seed: Seed) -> u64 fails { InvalidInput } {
+    validate_seed(seed)?
+    let count: u64 = 0
+    for prof in seed.professions {
+        let ruleset: str = canonical_ruleset(prof.ruleset)
+        let faction: str = canonical_faction(prof.faction)
+        let converted: Vec<SeedSkillEntry> = []
+        for skill in prof.skills {
+            let pattern_entry: Option<SeedPatternEntry> = if skill.pattern is .Some(pattern) {
+                let mats: Vec<RecipeMaterial> = []
+                for mat in pattern.materials {
+                    mats.push(RecipeMaterial { name: mat.name.clone(), item_id: .None, quantity: mat.quantity })
+                }
+                .Some(SeedPatternEntry { cost: pattern.cost, materials: mats })
+            } else {
+                .None
+            }
+            converted.push(SeedSkillEntry {
+                name: skill.name.clone(),
+                training_cost: skill.training_cost,
+                pattern: pattern_entry,
+            })
+        }
+
+        let found_idx: Option<u64> = snapshot_profession_index(snapshot, prof.name, ruleset, faction)
+        if found_idx is .Some(idx) {
+            if snapshot.professions.get_view(idx) is .Some(old) {
+                let merged_skills: Vec<SeedSkillEntry> = []
+                let used: Set<str> = Set.new<str>()
+                for old_skill in old.skills {
+                    let replacement: Option<SeedSkillEntry> = .None
+                    if !old_skill.name.is_empty() {
+                        for candidate in converted {
+                            if candidate.name == old_skill.name {
+                                replacement = .Some(candidate.clone())
+                                used.insert(candidate.name.clone())
+                            }
+                        }
+                    }
+                    if replacement is .Some(updated) {
+                        merged_skills.push(updated)
+                    } else {
+                        merged_skills.push(old_skill.clone())
+                    }
+                }
+                for candidate in converted {
+                    if !used.contains(candidate.name.clone()) {
+                        used.insert(candidate.name.clone())
+                        merged_skills.push(candidate.clone())
+                    }
+                }
+                let updated_prof: ProfessionData = ProfessionData {
+                    name: prof.name.clone(),
+                    ruleset: old.ruleset.clone(),
+                    faction: old.faction.clone(),
+                    slug: old.slug.clone(),
+                    recipes: old.recipes.clone(),
+                    skills: merged_skills,
+                }
+                snapshot.professions[idx] = updated_prof
+            }
+        } else {
+            snapshot.professions.push(ProfessionData {
+                name: prof.name.clone(),
+                ruleset: ruleset.clone(),
+                faction: faction.clone(),
+                slug: "",
+                recipes: [],
+                skills: converted,
+            })
+        }
+        count += 1
+    }
+    count
+}
+
+/// Index of one profession matching name and filters.
+pub fn snapshot_profession_index(snapshot: Snapshot, prof_name: str, ruleset: str, faction: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < snapshot.professions.len() {
+        if snapshot.professions.get_view(i) is .Some(p) {
+            if std.text.eq_ignore_ascii_case(p.name, prof_name) && profession_filter_matches(p.ruleset, p.faction, ruleset, faction) {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Counts used for the human-readable cache summary.
+pub fn load_stats(snapshot: Snapshot, ruleset: str, faction: str) -> CacheStats {
+    let want_ruleset: str = canonical_ruleset(ruleset)
+    let want_faction: str = canonical_faction(faction)
+    let matching: u64 = 0
+    let skills: u64 = 0
+    let training_total: i64 = 0
+    let patterns: u64 = 0
+    let material_names: Set<str> = Set.new<str>()
+    for p in snapshot.professions {
+        if profession_filter_matches(p.ruleset, p.faction, ruleset, faction) {
+            matching += 1
+            for s in p.skills {
+                skills += 1
+                training_total += s.training_cost
+            }
+        }
+        for s in p.skills {
+            if s.pattern is .Some(pattern) {
+                patterns += 1
+                for m in pattern.materials {
+                    material_names.insert(m.name.clone())
+                }
+            }
+        }
+        for r in p.recipes {
+            patterns += 1
+            for m in r.materials {
+                material_names.insert(m.name.clone())
+            }
+            for t in r.teach_items {
+                material_names.insert(t.clone())
+            }
+        }
+    }
+    let ah_prices: u64 = 0
+    let latest_update: str = ""
+    if market_index(snapshot, want_ruleset, want_faction) is .Some(idx) {
+        if snapshot.markets.get_view(idx) is .Some(m) {
+            ah_prices = m.prices.len()
+            latest_update = m.updated_at.clone()
+        }
+    }
+    CacheStats {
+        professions: matching,
+        total_professions: snapshot.professions.len(),
+        skills,
+        patterns,
+        materials: material_names.len(),
+        ah_prices,
+        latest_update,
+        training_total,
+    }
+}
+
+priv fn timestamp_is_older_than(stamp: str, now_ts: std.time.Timestamp, ttl_seconds: i64) -> bool {
+    if stamp.is_empty() { return true }
+    let parsed: Option<std.time.Timestamp> = try {
+        .Some(std.time.parse_rfc3339(stamp)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(ts) = parsed else { return true }
+    std.time.between(ts, now_ts) > std.time.seconds(ttl_seconds)
+}
+
+/// Whether the recipe catalog exists and was synced within the catalog TTL.
+pub fn catalog_is_fresh(snapshot: Snapshot, now_ts: std.time.Timestamp) -> bool {
+    if timestamp_is_older_than(snapshot.catalog_updated_at, now_ts, CATALOG_TTL_SECONDS) {
+        return false
+    }
+    for p in snapshot.professions {
+        if !p.slug.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the selected market has AH prices synced within the price TTL.
+pub fn prices_are_fresh(snapshot: Snapshot, ruleset: str, faction: str, now_ts: std.time.Timestamp) -> bool {
+    if market_index(snapshot, ruleset, faction) is .Some(idx) {
+        if snapshot.markets.get_view(idx) is .Some(m) {
+            return !timestamp_is_older_than(m.updated_at, now_ts, PRICE_TTL_SECONDS)
+        }
+    }
+    false
+}
