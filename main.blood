@@ -1092,6 +1092,151 @@ pub fn max_skill_for_level(slug: str, character_level: i64) -> i64 {
     cap
 }
 
+/// Try to replace alternating one-recipe-per-skill runs with contiguous recipe
+/// blocks. Greedy stock reuse can ping-pong between a reagent producer and the
+/// recipe that consumes it every skill point; a single-switch block is usually
+/// cheaper (and much shorter to render). Only accept a candidate that keeps
+/// every recipe usable at its assigned skill and either lowers the plan total
+/// or removes steps for at most 10% extra cost on that skill range.
+priv fn coalesce_alternating_picks(
+    choices: Vec<RecipeChoice>,
+    picks: Vec<Option<u64>>,
+    start: i64,
+    prices: Map<str, i64>,
+) -> Vec<Option<u64>> fails { std.Overflow } {
+    let out: Vec<Option<u64>> = picks.clone()
+    let pass: i64 = 0
+    while pass < 4 {
+        let scan: u64 = 0
+        let count: u64 = out.len()
+        let changed: bool = false
+        let current: BuiltSteps = build_steps_from(choices, out, start, prices)?
+        let best_total: i64 = current.recipe_total
+        let best_steps: u64 = current.steps.len()
+        while scan < count {
+            let first_pick: Option<u64> = out.get_cloned(scan) ?? .None
+            if first_pick is .Some(id_first) {
+                let id_a: u64 = id_first
+                let id_b: Option<u64> = .None
+                let last_id: u64 = id_a
+                let runs: u64 = 1
+                let end: u64 = scan + 1
+                let stop: bool = false
+                while end < count && !stop {
+                    let next_pick: Option<u64> = out.get_cloned(end) ?? .None
+                    if next_pick is .Some(pid) {
+                        let known_b: bool = if id_b is .Some(known) { pid == known } else { true }
+                        if pid == id_a || known_b {
+                            if pid != last_id {
+                                runs += 1
+                                last_id = pid
+                            }
+                            if pid != id_a && id_b is .None {
+                                id_b = .Some(pid)
+                            }
+                            end += 1
+                        } else {
+                            stop = true
+                        }
+                    } else {
+                        stop = true
+                    }
+                }
+                let segment_changed: bool = false
+                if id_b is .Some(id_second) && runs >= 3 {
+                    let segment_len: u64 = end - scan
+                    let original: Vec<Option<u64>> = []
+                    let oi: u64 = 0
+                    while oi < segment_len {
+                        original.push(out.get_cloned(scan + oi) ?? .None)
+                        oi += 1
+                    }
+                    let before: BuiltSteps = build_steps_from(choices, out, start, prices)?
+                    let segment_skill_start: i64 = start + scan.to_i64()
+                    let segment_skill_end: i64 = start + end.to_i64()
+                    let segment_cost: i64 = 0
+                    for step in before.steps {
+                        if step.from_skill >= segment_skill_start && step.from_skill < segment_skill_end {
+                            segment_cost = std.i64.checked_add(segment_cost, step.total)?
+                        }
+                    }
+                    let extra_budget: i64 = segment_cost / 10
+                    let best_order: i64 = -1
+                    let best_split: u64 = 0
+                    let order: i64 = 0
+                    while order < 2 {
+                        let first_choice: u64 = if order == 0 { id_a } else { id_second }
+                        let second_choice: u64 = if order == 0 { id_second } else { id_a }
+                        let split: u64 = 0
+                        while split <= segment_len {
+                            let valid: bool = true
+                            let pos: u64 = 0
+                            while pos < segment_len && valid {
+                                let chosen: u64 = if pos < split { first_choice } else { second_choice }
+                                let skill: i64 = start + (scan + pos).to_i64()
+                                let usable: bool = if choices.get_view(chosen) is .Some(choice) {
+                                    choice.start <= skill && skill < choice.grey
+                                } else {
+                                    false
+                                }
+                                if usable {
+                                    out[scan + pos] = .Some(chosen)
+                                } else {
+                                    valid = false
+                                }
+                                pos += 1
+                            }
+                            if valid {
+                                let candidate: BuiltSteps = build_steps_from(choices, out, start, prices)?
+                                let candidate_steps: u64 = candidate.steps.len()
+                                let cheaper: bool = candidate.recipe_total < best_total
+                                let same_fewer: bool = candidate.recipe_total == best_total && candidate_steps < best_steps
+                                let close_fewer: bool = candidate_steps < best_steps
+                                    && candidate.recipe_total <= best_total + extra_budget
+                                if cheaper || same_fewer || close_fewer {
+                                    best_total = candidate.recipe_total
+                                    best_steps = candidate_steps
+                                    best_order = order
+                                    best_split = split
+                                }
+                            }
+                            split += 1
+                        }
+                        order += 1
+                    }
+                    if best_order >= 0 {
+                        let first_choice: u64 = if best_order == 0 { id_a } else { id_second }
+                        let second_choice: u64 = if best_order == 0 { id_second } else { id_a }
+                        let pos: u64 = 0
+                        while pos < segment_len {
+                            out[scan + pos] = .Some(if pos < best_split { first_choice } else { second_choice })
+                            pos += 1
+                        }
+                        changed = true
+                        segment_changed = true
+                    } else {
+                        let pos: u64 = 0
+                        while pos < segment_len {
+                            out[scan + pos] = original.get_cloned(pos) ?? .None
+                            pos += 1
+                        }
+                    }
+                }
+                if segment_changed || id_b is .None {
+                    scan = end
+                } else {
+                    scan += 1
+                }
+            } else {
+                scan += 1
+            }
+        }
+        if !changed { break }
+        pass += 1
+    }
+    out
+}
+
 /// Compute the cheapest recipe-based leveling plan for a profession.
 ///
 /// Estimate assumptions (the free Umbral API gives only yellow/grey thresholds):
@@ -1198,17 +1343,28 @@ pub fn profession_plan_from(recipes: [RecipeEntry], prices: Map<str, i64>, slug:
     let no_profile: Vec<Vec<ItemDemand>> = []
     let baseline_picks: Vec<Option<u64>> = select_picks(choices, start, max_skill, no_profile, prices, false)
     let built: BuiltSteps = build_steps_from(choices, baseline_picks, start, prices)?
+    let best_picks: Vec<Option<u64>> = baseline_picks.clone()
     if has_reuse {
         let profile: Vec<Vec<ItemDemand>> = demand_profile_from(choices, baseline_picks, start)
         let passes: i64 = 0
         while passes < 2 {
             let picks: Vec<Option<u64>> = select_picks(choices, start, max_skill, profile, prices, true)
             let candidate: BuiltSteps = build_steps_from(choices, picks, start, prices)?
-            if candidate.recipe_total < built.recipe_total {
+            if candidate.recipe_total < built.recipe_total
+                || (candidate.recipe_total == built.recipe_total && candidate.steps.len() < built.steps.len())
+            {
                 built = candidate
+                best_picks = picks.clone()
             }
             profile = demand_profile_from(choices, picks, start)
             passes += 1
+        }
+        let smoothed_picks: Vec<Option<u64>> = coalesce_alternating_picks(choices, best_picks, start, prices)?
+        let smoothed: BuiltSteps = build_steps_from(choices, smoothed_picks, start, prices)?
+        if smoothed.steps.len() < built.steps.len()
+            || (smoothed.recipe_total < built.recipe_total && smoothed.steps.len() <= built.steps.len())
+        {
+            built = smoothed
         }
     }
     let steps: Vec<PlanStep> = built.steps
@@ -1423,7 +1579,7 @@ pub fn format_plan(name: str, plan: ProfessionPlan, ruleset: str, faction: str) 
             out.push(", covering ${plan.covered}/${plan.max_skill - plan.start_skill} skill levels\n")
         }
     }
-    out.push("Estimate: expected crafts use orange=100% and yellow/green chance=(grey-skill)/(grey-yellow); each recipe starts at its learned-at (orange) skill (fallback conservative yellow when unavailable), recipes that give no skill-ups are skipped, and special-source (quest-gated/drop/special-trainer) recipes are left out of the plan; crafted products left over from earlier steps cover later reagents, so recipe choice also credits products the remaining plan needs; per-step cost rounded up to copper; AH prices from Umbral Market; recipe skill thresholds from EverlookDB (game client) and source flags from Forever Data (LibForeverProfessions).\n")
+    out.push("Estimate: expected crafts use orange=100% and yellow/green chance=(grey-skill)/(grey-yellow); each recipe starts at its learned-at (orange) skill (fallback conservative yellow when unavailable), recipes that give no skill-ups are skipped, and special-source (quest-gated/drop/special-trainer) recipes are left out of the plan; crafted products left over from earlier steps cover later reagents, so recipe choice also credits products the remaining plan needs; alternating producer/consumer steps are grouped into contiguous recipe blocks when the shorter plan is cheaper or within 10% of that skill range's cost; per-step cost rounded up to copper; AH prices from Umbral Market; recipe skill thresholds from EverlookDB (game client) and source flags from Forever Data (LibForeverProfessions).\n")
     out.push("Prices: ${UMBRAL_CREDIT}\n")
     out
 }

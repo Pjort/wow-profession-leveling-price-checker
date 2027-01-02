@@ -828,6 +828,48 @@ test "planner keeps a yellow recipe longer when its product covers later demand"
     assert bag_reuse > 0
 }
 
+test "planner coalesces alternating producer and consumer recipe steps" {
+    let prices: Map<str, i64> = Map.new<str, i64>()
+    prices.insert("Heavy Stone", 419)
+    prices.insert("Bronze Bar", 180)
+    prices.insert("Heavy Blasting Powder", 434)
+    let recipes: Vec<RecipeEntry> = []
+    recipes.push(RecipeEntry {
+        name: "Heavy Blasting Powder",
+        item_id: .Some(4377),
+        product_quantity: 1,
+        required_skill: .None,
+        learn_skill: .Some(125),
+        yellow: 125,
+        grey: 145,
+        needs_recipe_item: false,
+        materials: [RecipeMaterial { name: "Heavy Stone", item_id: .Some(2838), quantity: 1 }],
+        teach_items: [],
+    })
+    recipes.push(RecipeEntry {
+        name: "Crafted Solid Shot",
+        item_id: .Some(8069),
+        product_quantity: 200,
+        required_skill: .None,
+        learn_skill: .Some(125),
+        yellow: 125,
+        grey: 145,
+        needs_recipe_item: false,
+        materials: [
+            RecipeMaterial { name: "Heavy Blasting Powder", item_id: .Some(4377), quantity: 1 },
+            RecipeMaterial { name: "Bronze Bar", item_id: .Some(2841), quantity: 1 },
+        ],
+        teach_items: [],
+    })
+    let plan: ProfessionPlan = profession_plan_from(recipes.view_of(), prices, "engineering", 60, 125, 145)?
+    assert plan.covered == 20
+    assert plan.steps.len() <= 2
+    assert plan.steps[0].recipe == "Heavy Blasting Powder"
+    if plan.steps.len() == 2 {
+        assert plan.steps[1].recipe == "Crafted Solid Shot"
+    }
+}
+
 test "recipe source and skill-table parsers reconcile auto and special flags" {
     let info: RecipeSkillInfo = parse_forever_recipe_sources(
         r#"{"professions":[{"name":"Alchemy","recipes":[{"spell":1249633,"name":"Sulfuric Acid","skill":40,"yellow":50,"grey":90,"trainer":150},{"spell":1244645,"name":"Lesser Discolored Healing Potion","skill":85,"yellow":85,"grey":125},{"spell":4508,"name":"Minor Discolored Healing Potion","skill":50,"yellow":55,"grey":95,"recipe_item":4597},{"spell":1245246,"name":"Minor Arcane Elixir","skill":1,"yellow":10,"grey":15,"auto":true}]}]}"#,

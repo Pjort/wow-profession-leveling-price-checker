@@ -890,8 +890,8 @@ function appendEstimateNote(body) {
     'plan-note',
     'Estimate: expected crafts use orange = 100% and yellow/green chance = (grey − skill) / (grey − yellow); '
       + 'trainer recipe orange is approximated as yellow − 30; crafted products left over from earlier steps cover later reagents, '
-      + 'so recipe choice also credits products the remaining plan needs; per-step cost rounded up to copper; AH prices from Umbral Market. '
-      + 'Prices: ',
+      + 'so recipe choice also credits products the remaining plan needs; alternating producer/consumer steps are grouped into contiguous recipe blocks when the shorter plan is cheaper or within 10% of that skill range\'s cost; '
+      + 'per-step cost rounded up to copper; AH prices from Umbral Market. Prices: ',
   );
   const link = h('a', null, 'Data by Umbral Market');
   link.href = UMBRAL_URL;
