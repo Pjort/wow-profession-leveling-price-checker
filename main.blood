@@ -12,12 +12,14 @@ priv const VERSION: str = "0.4.0"
 priv const STORE_FILE: str = "web/data.json"
 priv const UMBRAL_BASE: str = "https://umbralmarket.com/api/forever/v1"
 priv const UMBRAL_CREDIT: str = "Data by Umbral Market (https://umbralmarket.com/forever)"
+/// WoW Forever recipe skill thresholds (learned-at/orange skill) from game client tables.
+priv const RECIPE_SKILLS_URL: str = "https://recipes.raduolaru.ro/recipes.json"
 priv const MAX_SKILL: i64 = 300
 /// AH prices are refreshed hourly; recipes are refreshed daily.
 priv const PRICE_TTL_SECONDS: i64 = 3600
 priv const CATALOG_TTL_SECONDS: i64 = 86400
-/// Trainer-taught recipes from the free API omit their orange threshold;
-/// approximate it as 30 skill below yellow so low-level recipes are usable.
+/// Fallback only when a recipe has no learned-at threshold from any source:
+/// approximate orange as 30 skill below yellow.
 priv const TRAINER_ORANGE_WINDOW: i64 = 30
 
 /// An invalid value supplied by the user (seed file, price list, filter or API payload).
@@ -126,13 +128,14 @@ pub struct ItemsSnapshot {
     pub items: Map<i64, ItemPrice>,
 }
 
-/// Everything one `--sync` call fetches from Umbral Market.
+/// Everything one `--sync` call fetches from Umbral Market and the recipe skills table.
 pub struct SyncPayload {
     pub set: str,
     pub api_region: str,
     pub ruleset: str,
     pub faction: str,
     pub recipes: RecipeDoc,
+    pub recipe_skills: Map<i64, i64>,
     pub items: ItemsSnapshot,
 }
 
@@ -215,9 +218,13 @@ pub struct RecipeMaterial {
 @derive(std.Json, std.Show)
 pub struct RecipeEntry {
     pub name: str,
+    pub spell: Option<i64> = .None,
     pub item_id: Option<i64> = .None,
     pub product_quantity: i64 = 1,
     pub required_skill: Option<i64> = .None,
+    /// Learned-at (orange) skill from the recipe skill table; the minimum skill
+    /// at which the recipe can be trained/used, even when it starts above grey.
+    pub learn_skill: Option<i64> = .None,
     pub yellow: i64,
     pub grey: i64,
     pub needs_recipe_item: bool = false,
@@ -304,6 +311,32 @@ pub fn parse_ah_prices(text: str) -> Vec<AhPrice> fails { std.json.Bad } {
 /// Decode a `/recipes` response document.
 pub fn parse_recipes_document(text: str) -> RecipeDoc fails { std.json.Bad } {
     std.json.decode<RecipeDoc>(text)?
+}
+
+/// Decode the WoW Forever recipe skill table (a JSON array of recipe records)
+/// into learned-at (orange) skill thresholds keyed by crafting spell id.
+/// `learnedAt` is the trainer/recipe learned-at skill; item-taught recipes use
+/// their required `skill` when `learnedAt` is absent.
+pub fn parse_recipe_skills_document(text: str) -> Map<i64, i64> fails { std.json.Bad } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let doc: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let skills: Map<i64, i64> = Map.new<i64, i64>()
+    while doc.next_elem()? is .Some(row) {
+        let spell_opt: Option<i64> = row.opt_i64("spell")?
+        let learned_opt: Option<i64> = row.opt_i64("learnedAt")?
+        let skill_opt: Option<i64> = row.opt_i64("skill")?
+        let learn_opt: Option<i64> = if learned_opt is .Some(learned) && learned > 0 {
+            learned_opt
+        } else if skill_opt is .Some(skill) && skill > 0 {
+            skill_opt
+        } else {
+            .None
+        }
+        if spell_opt is .Some(spell) && learn_opt is .Some(learn) {
+            skills.insert(spell, learn)
+        }
+    }
+    skills
 }
 
 /// Decode a `/houses` response document.
@@ -449,7 +482,8 @@ pub fn resolve_set(houses: HousesDoc, ruleset: str) -> Option<HouseSet> {
     .None
 }
 
-/// Fetch the real WoW Forever recipes and/or AH item prices from Umbral Market.
+/// Fetch the real WoW Forever recipes, recipe skill thresholds and/or AH item
+/// prices from Umbral Market and the recipe skill table.
 pub fn fetch_umbral_payload(api_region: str, ruleset: str, faction: str, include_catalog: bool) -> SyncPayload needs { http.Client } fails { http.ClientError, std.json.Bad, InvalidInput } {
     let reg: str = std.text.ascii_lower_str(api_region.trim())
     if reg != "eu" && reg != "us" {
@@ -488,6 +522,12 @@ pub fn fetch_umbral_payload(api_region: str, ruleset: str, faction: str, include
     } else {
         RecipeDoc {}
     }
+    let recipe_skills: Map<i64, i64> = if include_catalog {
+        let skills_text: str = fetch_text(RECIPE_SKILLS_URL)?
+        parse_recipe_skills_document(skills_text)?
+    } else {
+        Map.new<i64, i64>()
+    }
 
     SyncPayload {
         set,
@@ -495,6 +535,7 @@ pub fn fetch_umbral_payload(api_region: str, ruleset: str, faction: str, include
         ruleset: canon_ruleset,
         faction: canon_faction,
         recipes,
+        recipe_skills,
         items,
     }
 }
@@ -991,8 +1032,9 @@ pub fn max_skill_for_level(slug: str, character_level: i64) -> i64 {
 /// Compute the cheapest recipe-based leveling plan for a profession.
 ///
 /// Estimate assumptions (the free Umbral API gives only yellow/grey thresholds):
-/// - item-taught recipes are usable from their required skill to grey;
-/// - trainer-taught recipes start `yellow - 30` (approximate orange);
+/// - each recipe is usable from its learned-at (orange) skill to grey; item-taught
+///   recipes fall back to their required skill, and unknown recipes to `yellow - 30`;
+/// - recipes whose learn skill is at or above grey give no skill-ups and are skipped;
 /// - expected crafts per skill point: orange = 1, yellow/green =
 ///   (grey - yellow) / (grey - skill), so failed skill-ups are modelled as
 ///   expected crafts (rounded up to whole copper per step);
@@ -1044,13 +1086,13 @@ pub fn profession_plan_from(recipes: [RecipeEntry], prices: Map<str, i64>, slug:
     let choice_id: i64 = 0
     let has_reuse: bool = false
     for r in recipes {
-        let required: Option<i64> = r.required_skill
+        let required: Option<i64> = if r.learn_skill is .Some(learned) { .Some(learned) } else { r.required_skill }
         let yellow: i64 = r.yellow
         let grey: i64 = if r.grey > max_skill { max_skill } else { r.grey }
         let start: i64 = if required is .Some(req) {
             if req < 1 { 1 } else { req }
         } else {
-            let approx: i64 = yellow - TRAINER_ORANGE_WINDOW
+            let approx: i64 = if yellow >= grey { yellow } else { yellow - TRAINER_ORANGE_WINDOW }
             if approx < 1 { 1 } else { approx }
         }
         if grey > start && max_skill > 1 {
@@ -1314,7 +1356,7 @@ pub fn format_plan(name: str, plan: ProfessionPlan, ruleset: str, faction: str) 
             out.push(", covering ${plan.covered}/${plan.max_skill - plan.start_skill} skill levels\n")
         }
     }
-    out.push("Estimate: expected crafts use orange=100% and yellow/green chance=(grey-skill)/(grey-yellow); trainer recipe orange is approximated as yellow-30; crafted products left over from earlier steps cover later reagents, so recipe choice also credits products the remaining plan needs; per-step cost rounded up to copper; AH prices from Umbral Market.\n")
+    out.push("Estimate: expected crafts use orange=100% and yellow/green chance=(grey-skill)/(grey-yellow); each recipe starts at its learned-at (orange) skill (fallback yellow-30 when unavailable), and recipes that give no skill-ups are skipped; crafted products left over from earlier steps cover later reagents, so recipe choice also credits products the remaining plan needs; per-step cost rounded up to copper; AH prices from Umbral Market; recipe skill thresholds from the WoW Forever recipe skill table.\n")
     out.push("Prices: ${UMBRAL_CREDIT}\n")
     out
 }
@@ -1392,8 +1434,8 @@ priv fn sync_from_umbral(c: Cli, mut snapshot: Snapshot, include_catalog: bool, 
             .Ok(fetch_umbral_payload(c.api_region, c.ruleset, c.faction, include_catalog)?)
         } catch {
             InvalidInput { message } => .Err(message),
-            std.json.Bad { at, .. } => .Err("Umbral Market returned invalid JSON (byte ${at})"),
-            e => .Err("Umbral Market request failed: ${e}"),
+            std.json.Bad { at, .. } => .Err("Umbral Market or recipe skill table returned invalid JSON (byte ${at})"),
+            e => .Err("Umbral Market / recipe skill table request failed: ${e}"),
         }
     }
     let payload: SyncPayload = match fetched {
@@ -1401,7 +1443,7 @@ priv fn sync_from_umbral(c: Cli, mut snapshot: Snapshot, include_catalog: bool, 
         .Err(message) => return .Err(message),
     }
     if include_catalog {
-        let recipe_count: u64 = sync_umbral_catalog(mut snapshot, payload.recipes, payload.items.clone())
+        let recipe_count: u64 = sync_umbral_catalog(mut snapshot, payload.recipes, payload.items.clone(), payload.recipe_skills)
         snapshot.catalog_updated_at = now.clone()
         say("Synced ${recipe_count} recipes from Umbral Market (${payload.api_region}, set ${payload.set})\n")?
     }

@@ -9,6 +9,7 @@ Defaults target **WoW Forever, Roleplay ruleset, Alliance, EU**. Change them wit
 The primary mode is `--sync`, which fetches:
 
 * **Recipes** from Umbral Market's free WoW Forever API (`/api/forever/v1/recipes`): recipe name, profession, product, reagents, taught‑by recipe items, required skill, yellow and grey thresholds.
+* **Recipe learn-skill thresholds** from the open WoW Forever recipe skill table ([`recipes.raduolaru.ro/recipes.json`](https://recipes.raduolaru.ro/recipes.json), built from the game client tables): the learned‑at (orange) skill each recipe needs, so trainer recipes are never scheduled before they can be learned.
 * **Auction‑house prices** from `/api/forever/v1/items?region=…&set=…&faction=…`, resolved from `/houses`.
 * Prices are per **ruleset and faction** because WoW Forever keeps separate economies per ruleset.
 
@@ -144,7 +145,7 @@ Recipe steps (expected crafts include failed skill-ups):
   50-128: Longjaw Mud Snapper ~151.1 crafts @ 5c/craft + recipe 7s 98c = 15s 54c
   ...
 Total (expected): 8g 74s 11c (trainer/book/quest 1g 6s 0c + recipes 7g 68s 11c), covering 299/299 skill levels
-Estimate: expected crafts use orange=100% and yellow/green chance=(grey-skill)/(grey-yellow); trainer recipe orange is approximated as yellow-30; crafted products left over from earlier steps cover later reagents, so recipe choice also credits products the remaining plan needs; per-step cost rounded up to copper; AH prices from Umbral Market.
+Estimate: expected crafts use orange=100% and yellow/green chance=(grey-skill)/(grey-yellow); each recipe starts at its learned-at (orange) skill (fallback yellow-30 when unavailable), and recipes that give no skill-ups are skipped; crafted products left over from earlier steps cover later reagents, so recipe choice also credits products the remaining plan needs; per-step cost rounded up to copper; AH prices from Umbral Market; recipe skill thresholds from the WoW Forever recipe skill table.
 ```
 
 Example partial plan:
@@ -212,8 +213,8 @@ The **free Umbral Market API only returns `yellow` and `grey`** thresholds (and 
 
 Therefore `--plan` / `--list` is an **expected-value estimate** with these explicit assumptions:
 
-* Item-taught recipes are usable from their required `skill` up to `grey`.
-* Trainer-taught recipes are approximated as usable from `yellow - 30` up to `grey` (approximated orange).
+* Each recipe is usable from its learned-at (orange) skill up to `grey`. `--sync` fills this from the recipe skill table; item-taught recipes fall back to their required `skill`, and recipes missing a learn skill fall back to `yellow - 30`.
+* Recipes whose learn skill is at or above `grey` give no skill-ups and are skipped (for example quest/cosmetic recipes such as Mana Well).
 * **Failed skill-ups are modelled as expected crafts.** At skill `s`, a recipe has chance `100%` while orange (`s < yellow`), `0%` at/after `grey`, and in between chance `(grey - s) / (grey - yellow)` for yellow/green. Expected crafts for one skill point is `1 / chance`; expected crafts for a skill range are summed, then cost is rounded up to whole copper per step. Actual results vary with RNG — this is the average, not a guarantee.
 * **Crafted products are reused as reagents.** Within one profession plan, products crafted by an earlier step (matched by item id, e.g. Tailoring bolts, Blacksmithing grinding/sharpening stones, Engineering powders/tubes/casings, Mining bars for Bronze/Steel) are tracked as leftover stock and cover later steps' reagent needs before those reagents are bought at AH prices. Steps show the copper saved (`- leftovers …` in the CLI, **Leftover savings** in the web UI), and the plan total is net of that reuse. Cross-profession reuse (for example Mining bars used by Blacksmithing) is not counted because each plan covers one profession.
 * **Leftover value steers recipe choice.** The per-skill-point picker credits the expected products of a craft (including products from yellow/green failed skill-ups) against the remaining plan's demand at AH price, capped by that demand. A recipe whose product is needed later can therefore stay the cheapest choice through its yellow/green range, where its extra crafts also build stock for later steps.
@@ -221,7 +222,7 @@ Therefore `--plan` / `--list` is an **expected-value estimate** with these expli
 * Prices are a snapshot of the selected ruleset/faction AH and use market value (`mkt`) when positive, otherwise lowest buyout (`minp`), otherwise median (`med`). Missing material prices make a recipe unavailable.
 * Gathering professions (Herbalism, Skinning, Fishing) are marked `gathering (not costed)` because they are leveled by gathering, not by crafting recipes. **Mining is costed** like a crafting profession because it has smelting recipes (`Smelt Copper`, `Smelt Tin`, `Smelt Bronze`, ... up to `Smelt Heavy Thorium`) from the recipe catalog.
 
-The orange start for trainer-taught recipes and the exact yellow/green probabilities are community approximations because the free API does not expose exact orange/green thresholds; plans are clearly labelled as estimates.
+Trainer learned-at (orange) skills come from the recipe skill table (game client tables); the exact yellow/green skill-up probabilities are still approximations because the free API does not expose them. Plans are clearly labelled as estimates.
 
 ## Storage
 
@@ -250,9 +251,11 @@ The snapshot shape (also the input to the WebAssembly planner) is:
       "recipes": [
         {
           "name": "Minor Healing Potion",
+          "spell": 233,
           "item_id": 118,
           "product_quantity": 1,
           "required_skill": null,
+          "learn_skill": 1,
           "yellow": 25,
           "grey": 60,
           "needs_recipe_item": false,
@@ -269,7 +272,7 @@ The snapshot shape (also the input to the WebAssembly planner) is:
 * Synced professions use `ruleset = 'all'`, `faction = 'all'` and an Umbral slug (`alchemy`, `first-aid`, …).
 * `prices` are copper per unit, isolated per ruleset/faction market. `--sync` / `--refresh-prices` **replace** the selected market's prices with the current scan; `--ah-file` / `--ah-url` upsert custom rows.
 * `skills` is only used by custom `--seed` data (old simple skill model); seeded skills carry their `name` so re-imports update in place.
-* `--sync` replaces each real profession's `recipes` on each run.
+* `--sync` replaces each real profession's `recipes` on each run, fetching the recipe skill table too so each recipe's `learn_skill` is current. Browser refreshes keep the stored `learn_skill` for matching recipe `spell` ids.
 * Price-only refresh rewrites only the selected market entry; catalog entries stay untouched. Saves replace `web/data.json` in one write after validation, so a failed import does not partially update the file.
 * `--export-web <PATH>` writes a copy of the current snapshot to another path.
 
@@ -397,7 +400,7 @@ blood test
 
 | File | Purpose |
 |---|---|
-| `main.blood` | CLI, Umbral Market fetch, pure recipe planner, pricing, formatting |
+| `main.blood` | CLI, Umbral Market + recipe skill table fetch, pure recipe planner, pricing, formatting |
 | `store.blood` | Shared JSON snapshot store, seed/AH/catalog merge, stats and freshness (used by CLI and wasm) |
 | `wasm.blood` | WebAssembly (`wasm32-unknown-unknown`) exports for the web UI (planner + API response merge) |
 | `main_tests.blood` | Native tests: store round-trip, seed, validation, pricing, filters, ranks/gates, currency, recipe parsing, sync/plan, ranges, freshness, HTTP, web snapshot/wasm exports |

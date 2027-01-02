@@ -530,7 +530,7 @@ pub fn wpc_apply_catalog(handle: u64, recipes_json: [u8], items_json: [u8], now:
             return write_json(text, mut out)
         },
     }
-    let updated: u64 = sync_umbral_catalog(mut snapshot, doc, items)
+    let updated: u64 = sync_umbral_catalog(mut snapshot, doc, items, Map.new<i64, i64>())
     snapshot.catalog_updated_at = now_text.clone()
     snapshot.generated_at = now_text.clone()
     let _ = std.hot.try_box_put<Snapshot>(handle, move snapshot)

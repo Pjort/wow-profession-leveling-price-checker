@@ -219,8 +219,20 @@ priv fn find_catalog_build(builds: [CatalogBuild], slug: str) -> Option<u64> {
 }
 
 /// Import/update the real professions and recipes from an Umbral `/recipes`
-/// document, replacing each profession's recipes. Returns the recipe count.
-pub fn sync_umbral_catalog(mut snapshot: Snapshot, doc: RecipeDoc, items: ItemsSnapshot) -> u64 {
+/// document, replacing each profession's recipes. `recipe_skills` maps crafting
+/// spell ids to learned-at (orange) skill thresholds; recipes not in the map
+/// keep a previously stored threshold for the same spell (so browser refreshes
+/// do not drop them), else fall back to item-taught required skill. Returns the
+/// recipe count.
+pub fn sync_umbral_catalog(mut snapshot: Snapshot, doc: RecipeDoc, items: ItemsSnapshot, recipe_skills: Map<i64, i64>) -> u64 {
+    let existing_skills: Map<i64, i64> = Map.new<i64, i64>()
+    for p in snapshot.professions {
+        for old in p.recipes {
+            if old.spell is .Some(spell) && old.learn_skill is .Some(learned) {
+                existing_skills.insert(spell, learned)
+            }
+        }
+    }
     let builds: Vec<CatalogBuild> = []
     let recipe_count: u64 = 0
     for rec in doc.recipes {
@@ -281,11 +293,23 @@ pub fn sync_umbral_catalog(mut snapshot: Snapshot, doc: RecipeDoc, items: ItemsS
                 }
             }
         }
+        let known_learn: Option<i64> = if rec.spell is .Some(spell) {
+            if recipe_skills.lookup(spell) is .Some(learned) {
+                .Some(learned)
+            } else {
+                existing_skills.lookup(spell)
+            }
+        } else {
+            .None
+        }
+        let learn_skill: Option<i64> = if known_learn is .Some(learned) { .Some(learned) } else { rec.skill }
         let entry: RecipeEntry = RecipeEntry {
             name: rec.name.clone(),
+            spell: rec.spell,
             item_id: rec.product,
             product_quantity: product_qty,
             required_skill: rec.skill,
+            learn_skill,
             yellow: rec.yellow ?? 0i64,
             grey: rec.grey ?? 0i64,
             needs_recipe_item: rec.taught_by.len() > 0,
