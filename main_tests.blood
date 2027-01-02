@@ -830,13 +830,11 @@ test "planner keeps a yellow recipe longer when its product covers later demand"
 
 test "recipe skill table maps spell ids to learned-at skill" {
     let skills: Map<i64, i64> = parse_recipe_skills_document(
-        r#"[{"spell":1249633,"name":"Sulfuric Acid","skill":1,"learnedAt":40},{"spell":1250793,"name":"Elixir of Minor Spirit","skill":15,"learnedAt":null},{"spell":1230564,"name":"Mana Well","skill":1,"learnedAt":20},{"spell":999,"skill":1}]"#,
+        r#"{"professions":[{"name":"Alchemy","recipes":[{"spell":1249633,"name":"Sulfuric Acid","skill":40,"yellow":50,"grey":90},{"spell":1244645,"name":"Lesser Discolored Healing Potion","skill":85,"yellow":85,"grey":125}]}]}"#,
     )?
     assert skills.lookup(1249633) == .Some(40)
-    assert skills.lookup(1250793) == .Some(15)
-    assert skills.lookup(1230564) == .Some(20)
-    assert skills.lookup(999) == .Some(1)
-    assert skills.len() == 4
+    assert skills.lookup(1244645) == .Some(85)
+    assert skills.len() == 2
 }
 
 test "planner gates recipes at learned-at skill and skips recipes with no skill-up range" {

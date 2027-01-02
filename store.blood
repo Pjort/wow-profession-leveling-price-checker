@@ -302,7 +302,15 @@ pub fn sync_umbral_catalog(mut snapshot: Snapshot, doc: RecipeDoc, items: ItemsS
         } else {
             .None
         }
-        let learn_skill: Option<i64> = if known_learn is .Some(learned) { .Some(learned) } else { rec.skill }
+        let learn_skill: Option<i64> = if known_learn is .Some(learned) {
+            .Some(learned)
+        } else if rec.skill is .Some(required) {
+            .Some(required)
+        } else if rec.spell is .Some(_) && rec.yellow is .Some(yellow_skill) && yellow_skill > 0 {
+            .Some(yellow_skill)
+        } else {
+            .None
+        }
         let entry: RecipeEntry = RecipeEntry {
             name: rec.name.clone(),
             spell: rec.spell,

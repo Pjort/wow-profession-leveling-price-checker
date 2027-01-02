@@ -9,7 +9,7 @@ Defaults target **WoW Forever, Roleplay ruleset, Alliance, EU**. Change them wit
 The primary mode is `--sync`, which fetches:
 
 * **Recipes** from Umbral Market's free WoW Forever API (`/api/forever/v1/recipes`): recipe name, profession, product, reagents, taught‑by recipe items, required skill, yellow and grey thresholds.
-* **Recipe learn-skill thresholds** from the open WoW Forever recipe skill table ([`recipes.raduolaru.ro/recipes.json`](https://recipes.raduolaru.ro/recipes.json), built from the game client tables): the learned‑at (orange) skill each recipe needs, so trainer recipes are never scheduled before they can be learned.
+* **Recipe learn-skill thresholds** from [Forever Data](https://foreverdata.danpiel.net/)'s professions dataset (Danpiel's LibForeverProfessions, MIT, built from WoW Forever game client and trainer data): the learned‑at (orange) skill each recipe needs, so trainer recipes are never scheduled before they can be learned.
 * **Auction‑house prices** from `/api/forever/v1/items?region=…&set=…&faction=…`, resolved from `/houses`.
 * Prices are per **ruleset and faction** because WoW Forever keeps separate economies per ruleset.
 
@@ -145,7 +145,7 @@ Recipe steps (expected crafts include failed skill-ups):
   50-128: Longjaw Mud Snapper ~151.1 crafts @ 5c/craft + recipe 7s 98c = 15s 54c
   ...
 Total (expected): 8g 74s 11c (trainer/book/quest 1g 6s 0c + recipes 7g 68s 11c), covering 299/299 skill levels
-Estimate: expected crafts use orange=100% and yellow/green chance=(grey-skill)/(grey-yellow); each recipe starts at its learned-at (orange) skill (fallback yellow-30 when unavailable), and recipes that give no skill-ups are skipped; crafted products left over from earlier steps cover later reagents, so recipe choice also credits products the remaining plan needs; per-step cost rounded up to copper; AH prices from Umbral Market; recipe skill thresholds from the WoW Forever recipe skill table.
+Estimate: expected crafts use orange=100% and yellow/green chance=(grey-skill)/(grey-yellow); each recipe starts at its learned-at (orange) skill (fallback yellow-30 when unavailable), and recipes that give no skill-ups are skipped; crafted products left over from earlier steps cover later reagents, so recipe choice also credits products the remaining plan needs; per-step cost rounded up to copper; AH prices from Umbral Market; recipe skill thresholds from Forever Data (LibForeverProfessions).
 ```
 
 Example partial plan:
@@ -213,7 +213,7 @@ The **free Umbral Market API only returns `yellow` and `grey`** thresholds (and 
 
 Therefore `--plan` / `--list` is an **expected-value estimate** with these explicit assumptions:
 
-* Each recipe is usable from its learned-at (orange) skill up to `grey`. `--sync` fills this from the recipe skill table; item-taught recipes fall back to their required `skill`, and recipes missing a learn skill fall back to `yellow - 30`.
+* Each recipe is usable from its learned-at (orange) skill up to `grey`. `--sync` fills this from Forever Data's recipe skill table; item-taught recipes fall back to their required `skill`, and trainer recipes still missing a value fall back to `yellow` (conservative) so they are never scheduled before they can be learned.
 * Recipes whose learn skill is at or above `grey` give no skill-ups and are skipped (for example quest/cosmetic recipes such as Mana Well).
 * **Failed skill-ups are modelled as expected crafts.** At skill `s`, a recipe has chance `100%` while orange (`s < yellow`), `0%` at/after `grey`, and in between chance `(grey - s) / (grey - yellow)` for yellow/green. Expected crafts for one skill point is `1 / chance`; expected crafts for a skill range are summed, then cost is rounded up to whole copper per step. Actual results vary with RNG — this is the average, not a guarantee.
 * **Crafted products are reused as reagents.** Within one profession plan, products crafted by an earlier step (matched by item id, e.g. Tailoring bolts, Blacksmithing grinding/sharpening stones, Engineering powders/tubes/casings, Mining bars for Bronze/Steel) are tracked as leftover stock and cover later steps' reagent needs before those reagents are bought at AH prices. Steps show the copper saved (`- leftovers …` in the CLI, **Leftover savings** in the web UI), and the plan total is net of that reuse. Cross-profession reuse (for example Mining bars used by Blacksmithing) is not counted because each plan covers one profession.
@@ -222,7 +222,7 @@ Therefore `--plan` / `--list` is an **expected-value estimate** with these expli
 * Prices are a snapshot of the selected ruleset/faction AH and use market value (`mkt`) when positive, otherwise lowest buyout (`minp`), otherwise median (`med`). Missing material prices make a recipe unavailable.
 * Gathering professions (Herbalism, Skinning, Fishing) are marked `gathering (not costed)` because they are leveled by gathering, not by crafting recipes. **Mining is costed** like a crafting profession because it has smelting recipes (`Smelt Copper`, `Smelt Tin`, `Smelt Bronze`, ... up to `Smelt Heavy Thorium`) from the recipe catalog.
 
-Trainer learned-at (orange) skills come from the recipe skill table (game client tables); the exact yellow/green skill-up probabilities are still approximations because the free API does not expose them. Plans are clearly labelled as estimates.
+Trainer learned-at (orange) skills come from Forever Data's recipe skill table (game client and trainer data); the exact yellow/green skill-up probabilities are still approximations because the free API does not expose them. Plans are clearly labelled as estimates.
 
 ## Storage
 

@@ -12,8 +12,9 @@ priv const VERSION: str = "0.4.0"
 priv const STORE_FILE: str = "web/data.json"
 priv const UMBRAL_BASE: str = "https://umbralmarket.com/api/forever/v1"
 priv const UMBRAL_CREDIT: str = "Data by Umbral Market (https://umbralmarket.com/forever)"
-/// WoW Forever recipe skill thresholds (learned-at/orange skill) from game client tables.
-priv const RECIPE_SKILLS_URL: str = "https://recipes.raduolaru.ro/recipes.json"
+/// WoW Forever recipe skill thresholds (learned-at/orange skill) from Forever Data
+/// (LibForeverProfessions, MIT), built from the game client and trainer data.
+priv const RECIPE_SKILLS_URL: str = "https://foreverdata.danpiel.net/v1/datasets/professions.json"
 priv const MAX_SKILL: i64 = 300
 /// AH prices are refreshed hourly; recipes are refreshed daily.
 priv const PRICE_TTL_SECONDS: i64 = 3600
@@ -313,27 +314,22 @@ pub fn parse_recipes_document(text: str) -> RecipeDoc fails { std.json.Bad } {
     std.json.decode<RecipeDoc>(text)?
 }
 
-/// Decode the WoW Forever recipe skill table (a JSON array of recipe records)
-/// into learned-at (orange) skill thresholds keyed by crafting spell id.
-/// `learnedAt` is the trainer/recipe learned-at skill; item-taught recipes use
-/// their required `skill` when `learnedAt` is absent.
+/// Decode the Forever Data professions dataset into learned-at (orange) skill
+/// thresholds keyed by crafting spell id. Each profession's recipes carry their
+/// `spell` and learned-at `skill` (from the game client and trainer data).
 pub fn parse_recipe_skills_document(text: str) -> Map<i64, i64> fails { std.json.Bad } {
     let bytes: Vec<u8> = std.bytes.of_str(text)
     let doc: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let professions: std.json.Cursor = doc.field("professions")?
     let skills: Map<i64, i64> = Map.new<i64, i64>()
-    while doc.next_elem()? is .Some(row) {
-        let spell_opt: Option<i64> = row.opt_i64("spell")?
-        let learned_opt: Option<i64> = row.opt_i64("learnedAt")?
-        let skill_opt: Option<i64> = row.opt_i64("skill")?
-        let learn_opt: Option<i64> = if learned_opt is .Some(learned) && learned > 0 {
-            learned_opt
-        } else if skill_opt is .Some(skill) && skill > 0 {
-            skill_opt
-        } else {
-            .None
-        }
-        if spell_opt is .Some(spell) && learn_opt is .Some(learn) {
-            skills.insert(spell, learn)
+    while professions.next_elem()? is .Some(prof) {
+        let recipes: std.json.Cursor = prof.field("recipes")?
+        while recipes.next_elem()? is .Some(row) {
+            let spell_opt: Option<i64> = row.opt_i64("spell")?
+            let skill_opt: Option<i64> = row.opt_i64("skill")?
+            if spell_opt is .Some(spell) && skill_opt is .Some(skill) && skill > 0 {
+                skills.insert(spell, skill)
+            }
         }
     }
     skills
@@ -1356,7 +1352,7 @@ pub fn format_plan(name: str, plan: ProfessionPlan, ruleset: str, faction: str) 
             out.push(", covering ${plan.covered}/${plan.max_skill - plan.start_skill} skill levels\n")
         }
     }
-    out.push("Estimate: expected crafts use orange=100% and yellow/green chance=(grey-skill)/(grey-yellow); each recipe starts at its learned-at (orange) skill (fallback yellow-30 when unavailable), and recipes that give no skill-ups are skipped; crafted products left over from earlier steps cover later reagents, so recipe choice also credits products the remaining plan needs; per-step cost rounded up to copper; AH prices from Umbral Market; recipe skill thresholds from the WoW Forever recipe skill table.\n")
+    out.push("Estimate: expected crafts use orange=100% and yellow/green chance=(grey-skill)/(grey-yellow); each recipe starts at its learned-at (orange) skill (fallback yellow-30 when unavailable), and recipes that give no skill-ups are skipped; crafted products left over from earlier steps cover later reagents, so recipe choice also credits products the remaining plan needs; per-step cost rounded up to copper; AH prices from Umbral Market; recipe skill thresholds from Forever Data (LibForeverProfessions).\n")
     out.push("Prices: ${UMBRAL_CREDIT}\n")
     out
 }
