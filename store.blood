@@ -299,7 +299,9 @@ pub fn sync_umbral_catalog(mut snapshot: Snapshot, doc: RecipeDoc, items: ItemsS
                 }
             }
         }
-        let known_learn: Option<i64> = if rec.spell is .Some(spell) {
+        let known_learn: Option<i64> = if rec.skill is .Some(required) {
+            .Some(required)
+        } else if rec.spell is .Some(spell) {
             if recipe_skills.learn_by_spell.lookup(spell) is .Some(learned) {
                 .Some(learned)
             } else {
@@ -308,7 +310,10 @@ pub fn sync_umbral_catalog(mut snapshot: Snapshot, doc: RecipeDoc, items: ItemsS
         } else {
             .None
         }
-        let special_source: bool = if rec.spell is .Some(spell) {
+        let api_item_source: bool = rec.skill is .Some(_) || rec.taught_by.len() > 0
+        let special_source: bool = if api_item_source {
+            false
+        } else if rec.spell is .Some(spell) {
             if recipe_skills.special_spells.contains(spell) {
                 true
             } else if recipe_skills.learn_by_spell.contains(spell) {

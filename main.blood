@@ -12,9 +12,10 @@ priv const VERSION: str = "0.4.0"
 priv const STORE_FILE: str = "web/data.json"
 priv const UMBRAL_BASE: str = "https://umbralmarket.com/api/forever/v1"
 priv const UMBRAL_CREDIT: str = "Data by Umbral Market (https://umbralmarket.com/forever)"
-/// WoW Forever recipe skill thresholds (learned-at/orange skill) from Forever Data
-/// (LibForeverProfessions, MIT), built from the game client and trainer data.
-priv const RECIPE_SKILLS_URL: str = "https://foreverdata.danpiel.net/v1/datasets/professions.json"
+/// WoW Forever recipe source flags from Forever Data (LibForeverProfessions, MIT).
+priv const FOREVER_SOURCES_URL: str = "https://foreverdata.danpiel.net/v1/datasets/professions.json"
+/// WoW Forever profession spell rows (skillrank + source) from EverlookDB's game-client data.
+priv const EVERLOOK_SKILLS_URL: str = "https://everlookdb.com/api/v1/query?q=spells%20%7C%20where%20skilltype%20is%20profession%20%7C%20project%20id%2C%20skillrank%2C%20source%20%7C%20take%203000"
 priv const MAX_SKILL: i64 = 300
 /// AH prices are refreshed hourly; recipes are refreshed daily.
 priv const PRICE_TTL_SECONDS: i64 = 3600
@@ -325,11 +326,11 @@ pub fn parse_recipes_document(text: str) -> RecipeDoc fails { std.json.Bad } {
     std.json.decode<RecipeDoc>(text)?
 }
 
-/// Decode the Forever Data professions dataset into learned-at (orange) skill
-/// thresholds plus special-source flags keyed by crafting spell id. Each
-/// profession's recipes carry their `spell`, learned-at `skill`, and whether a
-/// normal `trainer`/`auto`/`recipe_item` source teaches them.
-pub fn parse_recipe_skills_document(text: str) -> RecipeSkillInfo fails { std.json.Bad } {
+/// Decode the Forever Data professions dataset into source flags keyed by
+/// crafting spell id: `learn_by_spell` carries auto-learned spells as skill 1
+/// (known when the profession is trained), and `special_spells` carries recipes
+/// with no normal trainer/auto/recipe-item source.
+pub fn parse_forever_recipe_sources(text: str) -> RecipeSkillInfo fails { std.json.Bad } {
     let bytes: Vec<u8> = std.bytes.of_str(text)
     let doc: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
     let professions: std.json.Cursor = doc.field("professions")?
@@ -338,13 +339,14 @@ pub fn parse_recipe_skills_document(text: str) -> RecipeSkillInfo fails { std.js
         let recipes: std.json.Cursor = prof.field("recipes")?
         while recipes.next_elem()? is .Some(row) {
             let spell_opt: Option<i64> = row.opt_i64("spell")?
-            let skill_opt: Option<i64> = row.opt_i64("skill")?
-            if spell_opt is .Some(spell) && skill_opt is .Some(skill) && skill > 0 {
-                info.learn_by_spell.insert(spell, skill)
+            if spell_opt is .Some(spell) {
                 let has_trainer: bool = row.get_field("trainer")? is .Some(_)
                 let has_recipe_item: bool = row.get_field("recipe_item")? is .Some(_)
                 let auto_opt: Option<bool> = row.opt_bool("auto")?
                 let is_auto: bool = if auto_opt is .Some(v) { v } else { false }
+                if is_auto {
+                    info.learn_by_spell.insert(spell, 1)
+                }
                 if !has_trainer && !has_recipe_item && !is_auto {
                     let _ = info.special_spells.insert(spell)
                 }
@@ -352,6 +354,35 @@ pub fn parse_recipe_skills_document(text: str) -> RecipeSkillInfo fails { std.js
         }
     }
     info
+}
+
+/// Decode EverlookDB's profession spell query rows (`id`, `skillrank`, `source`)
+/// into learned-at skill thresholds keyed by spell id. Auto-learned recipes are
+/// available from skill 1; rows with no trustworthy client learn skill are left
+/// out so the caller can fall back conservatively.
+pub fn parse_everlook_profession_skills(text: str) -> Map<i64, i64> fails { std.json.Bad } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let doc: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let rows: std.json.Cursor = doc.field("result")?.field("rows")?
+    let skills: Map<i64, i64> = Map.new<i64, i64>()
+    while rows.next_elem()? is .Some(row) {
+        let id: i64 = row.index(0)?.as_i64()?
+        let skillrank: i64 = row.index(1)?.as_i64()?
+        let source: str = row.index(2)?.as_str()?
+        let learn_opt: Option<i64> = if source.contains("auto") {
+            .Some(1)
+        } else if skillrank > 1 {
+            .Some(skillrank)
+        } else if source.contains("trainer") {
+            .Some(1)
+        } else {
+            .None
+        }
+        if learn_opt is .Some(learn) {
+            skills.insert(id, learn)
+        }
+    }
+    skills
 }
 
 /// Decode a `/houses` response document.
@@ -538,8 +569,25 @@ pub fn fetch_umbral_payload(api_region: str, ruleset: str, faction: str, include
         RecipeDoc {}
     }
     let recipe_skills: RecipeSkillInfo = if include_catalog {
-        let skills_text: str = fetch_text(RECIPE_SKILLS_URL)?
-        parse_recipe_skills_document(skills_text)?
+        let everlook_text: str = fetch_text(EVERLOOK_SKILLS_URL)?
+        let everlook: Map<i64, i64> = parse_everlook_profession_skills(everlook_text)?
+        let forever_text: str = fetch_text(FOREVER_SOURCES_URL)?
+        let forever: RecipeSkillInfo = parse_forever_recipe_sources(forever_text)?
+        let merged: RecipeSkillInfo = RecipeSkillInfo {}
+        for spell in everlook.keys_view() {
+            if everlook.lookup(spell) is .Some(learn) {
+                merged.learn_by_spell.insert(spell, learn)
+            }
+        }
+        for spell in forever.learn_by_spell.keys_view() {
+            if forever.learn_by_spell.lookup(spell) is .Some(learn) {
+                merged.learn_by_spell.insert(spell, learn)
+            }
+        }
+        for spell in forever.special_spells.items_view() {
+            let _ = merged.special_spells.insert(spell)
+        }
+        merged
     } else {
         RecipeSkillInfo {}
     }
@@ -1375,7 +1423,7 @@ pub fn format_plan(name: str, plan: ProfessionPlan, ruleset: str, faction: str) 
             out.push(", covering ${plan.covered}/${plan.max_skill - plan.start_skill} skill levels\n")
         }
     }
-    out.push("Estimate: expected crafts use orange=100% and yellow/green chance=(grey-skill)/(grey-yellow); each recipe starts at its learned-at (orange) skill (fallback yellow-30 when unavailable), recipes that give no skill-ups are skipped, and special-source (quest-gated/drop/special-trainer) recipes are left out of the plan; crafted products left over from earlier steps cover later reagents, so recipe choice also credits products the remaining plan needs; per-step cost rounded up to copper; AH prices from Umbral Market; recipe skill thresholds from Forever Data (LibForeverProfessions).\n")
+    out.push("Estimate: expected crafts use orange=100% and yellow/green chance=(grey-skill)/(grey-yellow); each recipe starts at its learned-at (orange) skill (fallback conservative yellow when unavailable), recipes that give no skill-ups are skipped, and special-source (quest-gated/drop/special-trainer) recipes are left out of the plan; crafted products left over from earlier steps cover later reagents, so recipe choice also credits products the remaining plan needs; per-step cost rounded up to copper; AH prices from Umbral Market; recipe skill thresholds from EverlookDB (game client) and source flags from Forever Data (LibForeverProfessions).\n")
     out.push("Prices: ${UMBRAL_CREDIT}\n")
     out
 }
@@ -1453,8 +1501,8 @@ priv fn sync_from_umbral(c: Cli, mut snapshot: Snapshot, include_catalog: bool, 
             .Ok(fetch_umbral_payload(c.api_region, c.ruleset, c.faction, include_catalog)?)
         } catch {
             InvalidInput { message } => .Err(message),
-            std.json.Bad { at, .. } => .Err("Umbral Market or recipe skill table returned invalid JSON (byte ${at})"),
-            e => .Err("Umbral Market / recipe skill table request failed: ${e}"),
+            std.json.Bad { at, .. } => .Err("Umbral Market or recipe data source returned invalid JSON (byte ${at})"),
+            e => .Err("Umbral Market / recipe data source request failed: ${e}"),
         }
     }
     let payload: SyncPayload = match fetched {

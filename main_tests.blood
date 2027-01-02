@@ -828,17 +828,26 @@ test "planner keeps a yellow recipe longer when its product covers later demand"
     assert bag_reuse > 0
 }
 
-test "recipe skill table maps spell ids to learned-at skill and special sources" {
-    let info: RecipeSkillInfo = parse_recipe_skills_document(
+test "recipe source and skill-table parsers reconcile auto and special flags" {
+    let info: RecipeSkillInfo = parse_forever_recipe_sources(
         r#"{"professions":[{"name":"Alchemy","recipes":[{"spell":1249633,"name":"Sulfuric Acid","skill":40,"yellow":50,"grey":90,"trainer":150},{"spell":1244645,"name":"Lesser Discolored Healing Potion","skill":85,"yellow":85,"grey":125},{"spell":4508,"name":"Minor Discolored Healing Potion","skill":50,"yellow":55,"grey":95,"recipe_item":4597},{"spell":1245246,"name":"Minor Arcane Elixir","skill":1,"yellow":10,"grey":15,"auto":true}]}]}"#,
     )?
-    assert info.learn_by_spell.lookup(1249633) == .Some(40)
-    assert info.learn_by_spell.lookup(1244645) == .Some(85)
-    assert info.learn_by_spell.len() == 4
+    assert info.learn_by_spell.lookup(1245246) == .Some(1)
+    assert info.learn_by_spell.len() == 1
     assert info.special_spells.contains(1244645)
     assert !info.special_spells.contains(1249633)
     assert !info.special_spells.contains(4508)
     assert !info.special_spells.contains(1245246)
+
+    let skills: Map<i64, i64> = parse_everlook_profession_skills(
+        r#"{"result":{"rows":[[2665,40,"trainer"],[2662,15,"trainer"],[7183,55,"auto"],[439088,1,""],[1250775,205,""]]}}"#,
+    )?
+    assert skills.lookup(2665) == .Some(40)
+    assert skills.lookup(2662) == .Some(15)
+    assert skills.lookup(7183) == .Some(1)
+    assert skills.lookup(1250775) == .Some(205)
+    assert skills.lookup(439088) is .None
+    assert skills.len() == 4
 }
 
 test "planner leaves special-source trainer recipes out of the plan" {
@@ -988,5 +997,34 @@ test "catalog sync stores learned-at skill and keeps it on a resync without thre
         let .Some(prof2) = prof_opt2 else { return }
         assert prof2.recipes[0].learn_skill == .Some(40)
         assert prof2.recipes[0].special_source
+
+        // API recipe-item data wins over source-table flags and learn thresholds.
+        let profs3: Map<str, str> = std.Map.new<str, str>()
+        profs3.insert("alchemy", "Alchemy")
+        let doc3: RecipeDoc = RecipeDoc {
+            professions: profs3,
+            recipes: [RecipeRecord {
+                name: "Item Potion",
+                profession: "alchemy",
+                qty: .Some(1),
+                reagents: [[1i64, 1i64],],
+                skill: .Some(100),
+                taught_by: [2i64],
+                spell: .Some(9999),
+                yellow: .Some(110),
+                grey: .Some(150),
+            }],
+        }
+        let items3: ItemsSnapshot = item_map([(1i64, "Herb", 5i64), (2i64, "Recipe Item", 100i64)])
+        let info3: RecipeSkillInfo = RecipeSkillInfo {}
+        info3.learn_by_spell.insert(9999, 90)
+        let _ = info3.special_spells.insert(9999)
+        assert sync_umbral_catalog(mut snapshot, doc3, items3, info3) == 1
+        let idx_opt3: Option<u64> = snapshot_profession_index(snapshot, "Alchemy", "rp", "alliance")
+        let .Some(idx3) = idx_opt3 else { return }
+        let prof_opt3: Option<ProfessionData> = snapshot.professions.get_cloned(idx3)
+        let .Some(prof3) = prof_opt3 else { return }
+        assert prof3.recipes[0].learn_skill == .Some(100)
+        assert !prof3.recipes[0].special_source
     }
 }
