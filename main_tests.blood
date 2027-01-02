@@ -841,7 +841,7 @@ test "recipe skill table maps spell ids to learned-at skill and special sources"
     assert !info.special_spells.contains(1245246)
 }
 
-test "planner avoids special-source recipes when a normal recipe can level" {
+test "planner leaves special-source trainer recipes out of the plan" {
     let prices: Map<str, i64> = Map.new<str, i64>()
     prices.insert("Herb", 10)
     prices.insert("Eye", 20)
@@ -862,7 +862,7 @@ test "planner avoids special-source recipes when a normal recipe can level" {
         name: "Special Potion",
         item_id: .Some(200),
         required_skill: .None,
-        learn_skill: .Some(85),
+        learn_skill: .Some(55),
         special_source: true,
         yellow: 85,
         grey: 125,
@@ -871,9 +871,25 @@ test "planner avoids special-source recipes when a normal recipe can level" {
         teach_items: [],
     })
     let plan: ProfessionPlan = profession_plan_from(recipes.view_of(), prices, "alchemy", 60, 80, 125)?
-    assert plan.steps.len() == 2
+    assert plan.steps.len() == 1
     assert plan.steps[0].recipe == "Normal Potion" && plan.steps[0].from_skill == 80 && plan.steps[0].to_skill == 105
-    assert plan.steps[1].recipe == "Special Potion" && plan.steps[1].from_skill == 105 && plan.steps[1].to_skill == 125
+    assert plan.covered == 25
+
+    let special_only: Vec<RecipeEntry> = []
+    special_only.push(RecipeEntry {
+        name: "Special Potion",
+        item_id: .Some(200),
+        required_skill: .None,
+        learn_skill: .Some(55),
+        special_source: true,
+        yellow: 85,
+        grey: 125,
+        needs_recipe_item: false,
+        materials: [RecipeMaterial { name: "Eye", item_id: .Some(2), quantity: 1 }],
+        teach_items: [],
+    })
+    let no_plan: ProfessionPlan = profession_plan_from(special_only.view_of(), prices, "alchemy", 60, 1, 125)?
+    assert no_plan.covered == 0 && no_plan.steps.len() == 0
 }
 
 test "planner gates recipes at learned-at skill and skips recipes with no skill-up range" {

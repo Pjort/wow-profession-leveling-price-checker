@@ -620,7 +620,6 @@ priv struct RecipeChoice {
     item_id: Option<i64>,
     product_quantity: i64,
     needs_recipe_item: bool,
-    special_source: bool,
     materials: Vec<RecipeMaterial>,
     start: i64,
     yellow: i64,
@@ -712,8 +711,6 @@ priv fn select_picks(
         }
         let best_index: Option<u64> = .None
         let best_eff: f64 = 0.0
-        let best_special_index: Option<u64> = .None
-        let best_special_eff: f64 = 0.0
         let count: u64 = choices.len()
         let ci: u64 = 0
         while ci < count {
@@ -759,24 +756,13 @@ priv fn select_picks(
                             eff_with_teach += choice.teach_cost.to_f64() / remaining.to_f64()
                         }
                     }
-                    if choice.special_source {
-                        if best_special_index is .None || eff_with_teach < best_special_eff {
-                            best_special_index = .Some(ci)
-                            best_special_eff = eff_with_teach
-                        }
-                    } else if best_index is .None || eff_with_teach < best_eff {
+                    if best_index is .None || eff_with_teach < best_eff {
                         best_index = .Some(ci)
                         best_eff = eff_with_teach
                     }
                 }
             }
             ci += 1
-        }
-        // Prefer normal-trainer / recipe-item recipes; only fall back to
-        // special-source (quest-gated, drop, special trainer) recipes when no
-        // normal recipe can level this skill point.
-        if best_index is .None && best_special_index is .Some(_) {
-            best_index = best_special_index
         }
         if best_index is .Some(bi) {
             if choices.get_view(bi) is .Some(chosen) {
@@ -1115,6 +1101,10 @@ pub fn profession_plan_from(recipes: [RecipeEntry], prices: Map<str, i64>, slug:
     let choice_id: i64 = 0
     let has_reuse: bool = false
     for r in recipes {
+        // Special-source recipes (quest-gated/special trainers, drops) can be
+        // hard to reach, so the generic leveling plan only uses normal-trainer
+        // and recipe-item recipes.
+        if r.special_source { continue }
         let required: Option<i64> = if r.learn_skill is .Some(learned) { .Some(learned) } else { r.required_skill }
         let yellow: i64 = r.yellow
         let grey: i64 = if r.grey > max_skill { max_skill } else { r.grey }
@@ -1138,7 +1128,6 @@ pub fn profession_plan_from(recipes: [RecipeEntry], prices: Map<str, i64>, slug:
                     item_id: r.item_id,
                     product_quantity: r.product_quantity,
                     needs_recipe_item: r.needs_recipe_item,
-                    special_source: r.special_source,
                     materials: r.materials.clone(),
                     start,
                     yellow,
@@ -1386,7 +1375,7 @@ pub fn format_plan(name: str, plan: ProfessionPlan, ruleset: str, faction: str) 
             out.push(", covering ${plan.covered}/${plan.max_skill - plan.start_skill} skill levels\n")
         }
     }
-    out.push("Estimate: expected crafts use orange=100% and yellow/green chance=(grey-skill)/(grey-yellow); each recipe starts at its learned-at (orange) skill (fallback yellow-30 when unavailable), recipes that give no skill-ups are skipped, and normal-trainer/recipe-item recipes are preferred over special-source (quest-gated/drop/special-trainer) recipes when both can level; crafted products left over from earlier steps cover later reagents, so recipe choice also credits products the remaining plan needs; per-step cost rounded up to copper; AH prices from Umbral Market; recipe skill thresholds from Forever Data (LibForeverProfessions).\n")
+    out.push("Estimate: expected crafts use orange=100% and yellow/green chance=(grey-skill)/(grey-yellow); each recipe starts at its learned-at (orange) skill (fallback yellow-30 when unavailable), recipes that give no skill-ups are skipped, and special-source (quest-gated/drop/special-trainer) recipes are left out of the plan; crafted products left over from earlier steps cover later reagents, so recipe choice also credits products the remaining plan needs; per-step cost rounded up to copper; AH prices from Umbral Market; recipe skill thresholds from Forever Data (LibForeverProfessions).\n")
     out.push("Prices: ${UMBRAL_CREDIT}\n")
     out
 }
