@@ -408,7 +408,7 @@ test "real recipe sync builds plans with trainer fees and gathering is not coste
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let snapshot: Snapshot = Snapshot {}
         let items: ItemsSnapshot = item_map([(1i64, "Herb", 10i64), (2i64, "Stone", 5i64)])
-        assert sync_umbral_catalog(mut snapshot, recipe_doc(), items, Map.new<i64, i64>()) == 3
+        assert sync_umbral_catalog(mut snapshot, recipe_doc(), items, RecipeSkillInfo {}) == 3
         assert sync_umbral_prices(mut snapshot, items, "rp", "alliance", "t0")? == 2
 
         let listing: Vec<ProfessionCost> = listing_for(snapshot, "rp", "alliance", 60)?
@@ -474,7 +474,7 @@ test "catalog sync replaces a profession's recipes" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let snapshot: Snapshot = Snapshot {}
         let items: ItemsSnapshot = item_map([(1i64, "Herb", 10i64), (2i64, "Stone", 5i64)])
-        assert sync_umbral_catalog(mut snapshot, recipe_doc(), items, Map.new<i64, i64>()) == 3
+        assert sync_umbral_catalog(mut snapshot, recipe_doc(), items, RecipeSkillInfo {}) == 3
         let profs: Map<str, str> = std.Map.new<str, str>()
         profs.insert("alchemy", "Alchemy")
         let smaller: RecipeDoc = RecipeDoc {
@@ -488,7 +488,7 @@ test "catalog sync replaces a profession's recipes" {
                 grey: .Some(60),
             }],
         }
-        assert sync_umbral_catalog(mut snapshot, smaller, items, Map.new<i64, i64>()) == 1
+        assert sync_umbral_catalog(mut snapshot, smaller, items, RecipeSkillInfo {}) == 1
         let idx_opt: Option<u64> = snapshot_profession_index(snapshot, "Alchemy", "rp", "alliance")
         let .Some(idx) = idx_opt else { return }
         let prof_opt: Option<ProfessionData> = snapshot.professions.get_cloned(idx)
@@ -501,7 +501,7 @@ test "cache freshness checks use hourly prices and daily catalogs" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let snapshot: Snapshot = Snapshot {}
         let items: ItemsSnapshot = item_map([(1i64, "Herb", 10i64)])
-        let _ = sync_umbral_catalog(mut snapshot, recipe_doc(), items, Map.new<i64, i64>())
+        let _ = sync_umbral_catalog(mut snapshot, recipe_doc(), items, RecipeSkillInfo {})
         let t0: std.time.Timestamp = std.time.parse_rfc3339("2026-12-29T00:00:00Z")?
         let t_30m: std.time.Timestamp = std.time.add(t0, std.time.seconds(1800))?
         let t_2h: std.time.Timestamp = std.time.add(t0, std.time.seconds(7200))?
@@ -545,7 +545,7 @@ test "web snapshot round-trips through the wasm planner exports" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let snapshot: Snapshot = Snapshot {}
         let snapshot_items: ItemsSnapshot = item_map([(1i64, "Herb", 10i64), (2i64, "Stone", 5i64)])
-        let _ = sync_umbral_catalog(mut snapshot, recipe_doc(), snapshot_items, Map.new<i64, i64>())
+        let _ = sync_umbral_catalog(mut snapshot, recipe_doc(), snapshot_items, RecipeSkillInfo {})
         let _ = sync_umbral_prices(mut snapshot, snapshot_items, "rp", "alliance", "t0")?
         snapshot.catalog_updated_at = "2026-12-29T00:00:00Z"
 
@@ -717,7 +717,7 @@ test "mining is costed through smelting recipes instead of gathering-only" {
             ],
         }
         let items: ItemsSnapshot = item_map([(1i64, "Copper Ore", 10i64)])
-        assert sync_umbral_catalog(mut snapshot, doc, items, Map.new<i64, i64>()) == 1
+        assert sync_umbral_catalog(mut snapshot, doc, items, RecipeSkillInfo {}) == 1
         assert sync_umbral_prices(mut snapshot, items, "rp", "alliance", "t0")? == 1
 
         let listing: Vec<ProfessionCost> = listing_for(snapshot, "rp", "alliance", 60)?
@@ -828,13 +828,52 @@ test "planner keeps a yellow recipe longer when its product covers later demand"
     assert bag_reuse > 0
 }
 
-test "recipe skill table maps spell ids to learned-at skill" {
-    let skills: Map<i64, i64> = parse_recipe_skills_document(
-        r#"{"professions":[{"name":"Alchemy","recipes":[{"spell":1249633,"name":"Sulfuric Acid","skill":40,"yellow":50,"grey":90},{"spell":1244645,"name":"Lesser Discolored Healing Potion","skill":85,"yellow":85,"grey":125}]}]}"#,
+test "recipe skill table maps spell ids to learned-at skill and special sources" {
+    let info: RecipeSkillInfo = parse_recipe_skills_document(
+        r#"{"professions":[{"name":"Alchemy","recipes":[{"spell":1249633,"name":"Sulfuric Acid","skill":40,"yellow":50,"grey":90,"trainer":150},{"spell":1244645,"name":"Lesser Discolored Healing Potion","skill":85,"yellow":85,"grey":125},{"spell":4508,"name":"Minor Discolored Healing Potion","skill":50,"yellow":55,"grey":95,"recipe_item":4597},{"spell":1245246,"name":"Minor Arcane Elixir","skill":1,"yellow":10,"grey":15,"auto":true}]}]}"#,
     )?
-    assert skills.lookup(1249633) == .Some(40)
-    assert skills.lookup(1244645) == .Some(85)
-    assert skills.len() == 2
+    assert info.learn_by_spell.lookup(1249633) == .Some(40)
+    assert info.learn_by_spell.lookup(1244645) == .Some(85)
+    assert info.learn_by_spell.len() == 4
+    assert info.special_spells.contains(1244645)
+    assert !info.special_spells.contains(1249633)
+    assert !info.special_spells.contains(4508)
+    assert !info.special_spells.contains(1245246)
+}
+
+test "planner avoids special-source recipes when a normal recipe can level" {
+    let prices: Map<str, i64> = Map.new<str, i64>()
+    prices.insert("Herb", 10)
+    prices.insert("Eye", 20)
+    let recipes: Vec<RecipeEntry> = []
+    recipes.push(RecipeEntry {
+        name: "Normal Potion",
+        item_id: .Some(100),
+        required_skill: .None,
+        learn_skill: .Some(1),
+        special_source: false,
+        yellow: 1,
+        grey: 105,
+        needs_recipe_item: false,
+        materials: [RecipeMaterial { name: "Herb", item_id: .Some(1), quantity: 1 }],
+        teach_items: [],
+    })
+    recipes.push(RecipeEntry {
+        name: "Special Potion",
+        item_id: .Some(200),
+        required_skill: .None,
+        learn_skill: .Some(85),
+        special_source: true,
+        yellow: 85,
+        grey: 125,
+        needs_recipe_item: false,
+        materials: [RecipeMaterial { name: "Eye", item_id: .Some(2), quantity: 1 }],
+        teach_items: [],
+    })
+    let plan: ProfessionPlan = profession_plan_from(recipes.view_of(), prices, "alchemy", 60, 80, 125)?
+    assert plan.steps.len() == 2
+    assert plan.steps[0].recipe == "Normal Potion" && plan.steps[0].from_skill == 80 && plan.steps[0].to_skill == 105
+    assert plan.steps[1].recipe == "Special Potion" && plan.steps[1].from_skill == 105 && plan.steps[1].to_skill == 125
 }
 
 test "planner gates recipes at learned-at skill and skips recipes with no skill-up range" {
@@ -899,8 +938,9 @@ test "catalog sync stores learned-at skill and keeps it on a resync without thre
             }],
         }
         let items: ItemsSnapshot = item_map([(1i64, "Pyrite", 5i64), (2i64, "Empty Vial", 1i64)])
-        let skills: Map<i64, i64> = Map.new<i64, i64>()
-        skills.insert(1249633, 40)
+        let skills: RecipeSkillInfo = RecipeSkillInfo {}
+        skills.learn_by_spell.insert(1249633, 40)
+        let _ = skills.special_spells.insert(1249633)
         assert sync_umbral_catalog(mut snapshot, doc, items, skills) == 1
         let idx_opt: Option<u64> = snapshot_profession_index(snapshot, "Alchemy", "rp", "alliance")
         let .Some(idx) = idx_opt else { return }
@@ -908,6 +948,7 @@ test "catalog sync stores learned-at skill and keeps it on a resync without thre
         let .Some(prof) = prof_opt else { return }
         assert prof.recipes[0].spell == .Some(1249633)
         assert prof.recipes[0].learn_skill == .Some(40)
+        assert prof.recipes[0].special_source
 
         let profs2: Map<str, str> = std.Map.new<str, str>()
         profs2.insert("alchemy", "Alchemy")
@@ -924,11 +965,12 @@ test "catalog sync stores learned-at skill and keeps it on a resync without thre
             }],
         }
         let items2: ItemsSnapshot = item_map([(1i64, "Pyrite", 5i64), (2i64, "Empty Vial", 1i64)])
-        assert sync_umbral_catalog(mut snapshot, doc2, items2, Map.new<i64, i64>()) == 1
+        assert sync_umbral_catalog(mut snapshot, doc2, items2, RecipeSkillInfo {}) == 1
         let idx_opt2: Option<u64> = snapshot_profession_index(snapshot, "Alchemy", "rp", "alliance")
         let .Some(idx2) = idx_opt2 else { return }
         let prof_opt2: Option<ProfessionData> = snapshot.professions.get_cloned(idx2)
         let .Some(prof2) = prof_opt2 else { return }
         assert prof2.recipes[0].learn_skill == .Some(40)
+        assert prof2.recipes[0].special_source
     }
 }

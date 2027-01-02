@@ -129,6 +129,14 @@ pub struct ItemsSnapshot {
     pub items: Map<i64, ItemPrice>,
 }
 
+/// Recipe learned-at skills and special-source flags keyed by crafting spell id.
+pub struct RecipeSkillInfo {
+    pub learn_by_spell: Map<i64, i64> = std.Map.new(),
+    /// Recipes not taught by a normal trainer, auto-learned, or taught by a
+    /// recipe item (for example quest-gated special trainers or drops).
+    pub special_spells: Set<i64> = std.Set.new(),
+}
+
 /// Everything one `--sync` call fetches from Umbral Market and the recipe skills table.
 pub struct SyncPayload {
     pub set: str,
@@ -136,7 +144,7 @@ pub struct SyncPayload {
     pub ruleset: str,
     pub faction: str,
     pub recipes: RecipeDoc,
-    pub recipe_skills: Map<i64, i64>,
+    pub recipe_skills: RecipeSkillInfo,
     pub items: ItemsSnapshot,
 }
 
@@ -226,6 +234,9 @@ pub struct RecipeEntry {
     /// Learned-at (orange) skill from the recipe skill table; the minimum skill
     /// at which the recipe can be trained/used, even when it starts above grey.
     pub learn_skill: Option<i64> = .None,
+    /// True when the recipe has no normal trainer/auto/recipe-item source
+    /// (for example quest-gated special trainers or drops).
+    pub special_source: bool = false,
     pub yellow: i64,
     pub grey: i64,
     pub needs_recipe_item: bool = false,
@@ -315,24 +326,32 @@ pub fn parse_recipes_document(text: str) -> RecipeDoc fails { std.json.Bad } {
 }
 
 /// Decode the Forever Data professions dataset into learned-at (orange) skill
-/// thresholds keyed by crafting spell id. Each profession's recipes carry their
-/// `spell` and learned-at `skill` (from the game client and trainer data).
-pub fn parse_recipe_skills_document(text: str) -> Map<i64, i64> fails { std.json.Bad } {
+/// thresholds plus special-source flags keyed by crafting spell id. Each
+/// profession's recipes carry their `spell`, learned-at `skill`, and whether a
+/// normal `trainer`/`auto`/`recipe_item` source teaches them.
+pub fn parse_recipe_skills_document(text: str) -> RecipeSkillInfo fails { std.json.Bad } {
     let bytes: Vec<u8> = std.bytes.of_str(text)
     let doc: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
     let professions: std.json.Cursor = doc.field("professions")?
-    let skills: Map<i64, i64> = Map.new<i64, i64>()
+    let info: RecipeSkillInfo = RecipeSkillInfo {}
     while professions.next_elem()? is .Some(prof) {
         let recipes: std.json.Cursor = prof.field("recipes")?
         while recipes.next_elem()? is .Some(row) {
             let spell_opt: Option<i64> = row.opt_i64("spell")?
             let skill_opt: Option<i64> = row.opt_i64("skill")?
             if spell_opt is .Some(spell) && skill_opt is .Some(skill) && skill > 0 {
-                skills.insert(spell, skill)
+                info.learn_by_spell.insert(spell, skill)
+                let has_trainer: bool = row.get_field("trainer")? is .Some(_)
+                let has_recipe_item: bool = row.get_field("recipe_item")? is .Some(_)
+                let auto_opt: Option<bool> = row.opt_bool("auto")?
+                let is_auto: bool = if auto_opt is .Some(v) { v } else { false }
+                if !has_trainer && !has_recipe_item && !is_auto {
+                    let _ = info.special_spells.insert(spell)
+                }
             }
         }
     }
-    skills
+    info
 }
 
 /// Decode a `/houses` response document.
@@ -518,11 +537,11 @@ pub fn fetch_umbral_payload(api_region: str, ruleset: str, faction: str, include
     } else {
         RecipeDoc {}
     }
-    let recipe_skills: Map<i64, i64> = if include_catalog {
+    let recipe_skills: RecipeSkillInfo = if include_catalog {
         let skills_text: str = fetch_text(RECIPE_SKILLS_URL)?
         parse_recipe_skills_document(skills_text)?
     } else {
-        Map.new<i64, i64>()
+        RecipeSkillInfo {}
     }
 
     SyncPayload {
@@ -601,6 +620,7 @@ priv struct RecipeChoice {
     item_id: Option<i64>,
     product_quantity: i64,
     needs_recipe_item: bool,
+    special_source: bool,
     materials: Vec<RecipeMaterial>,
     start: i64,
     yellow: i64,
@@ -692,6 +712,8 @@ priv fn select_picks(
         }
         let best_index: Option<u64> = .None
         let best_eff: f64 = 0.0
+        let best_special_index: Option<u64> = .None
+        let best_special_eff: f64 = 0.0
         let count: u64 = choices.len()
         let ci: u64 = 0
         while ci < count {
@@ -737,13 +759,24 @@ priv fn select_picks(
                             eff_with_teach += choice.teach_cost.to_f64() / remaining.to_f64()
                         }
                     }
-                    if best_index is .None || eff_with_teach < best_eff {
+                    if choice.special_source {
+                        if best_special_index is .None || eff_with_teach < best_special_eff {
+                            best_special_index = .Some(ci)
+                            best_special_eff = eff_with_teach
+                        }
+                    } else if best_index is .None || eff_with_teach < best_eff {
                         best_index = .Some(ci)
                         best_eff = eff_with_teach
                     }
                 }
             }
             ci += 1
+        }
+        // Prefer normal-trainer / recipe-item recipes; only fall back to
+        // special-source (quest-gated, drop, special trainer) recipes when no
+        // normal recipe can level this skill point.
+        if best_index is .None && best_special_index is .Some(_) {
+            best_index = best_special_index
         }
         if best_index is .Some(bi) {
             if choices.get_view(bi) is .Some(chosen) {
@@ -1105,6 +1138,7 @@ pub fn profession_plan_from(recipes: [RecipeEntry], prices: Map<str, i64>, slug:
                     item_id: r.item_id,
                     product_quantity: r.product_quantity,
                     needs_recipe_item: r.needs_recipe_item,
+                    special_source: r.special_source,
                     materials: r.materials.clone(),
                     start,
                     yellow,
@@ -1352,7 +1386,7 @@ pub fn format_plan(name: str, plan: ProfessionPlan, ruleset: str, faction: str) 
             out.push(", covering ${plan.covered}/${plan.max_skill - plan.start_skill} skill levels\n")
         }
     }
-    out.push("Estimate: expected crafts use orange=100% and yellow/green chance=(grey-skill)/(grey-yellow); each recipe starts at its learned-at (orange) skill (fallback yellow-30 when unavailable), and recipes that give no skill-ups are skipped; crafted products left over from earlier steps cover later reagents, so recipe choice also credits products the remaining plan needs; per-step cost rounded up to copper; AH prices from Umbral Market; recipe skill thresholds from Forever Data (LibForeverProfessions).\n")
+    out.push("Estimate: expected crafts use orange=100% and yellow/green chance=(grey-skill)/(grey-yellow); each recipe starts at its learned-at (orange) skill (fallback yellow-30 when unavailable), recipes that give no skill-ups are skipped, and normal-trainer/recipe-item recipes are preferred over special-source (quest-gated/drop/special-trainer) recipes when both can level; crafted products left over from earlier steps cover later reagents, so recipe choice also credits products the remaining plan needs; per-step cost rounded up to copper; AH prices from Umbral Market; recipe skill thresholds from Forever Data (LibForeverProfessions).\n")
     out.push("Prices: ${UMBRAL_CREDIT}\n")
     out
 }

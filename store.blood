@@ -220,16 +220,22 @@ priv fn find_catalog_build(builds: [CatalogBuild], slug: str) -> Option<u64> {
 
 /// Import/update the real professions and recipes from an Umbral `/recipes`
 /// document, replacing each profession's recipes. `recipe_skills` maps crafting
-/// spell ids to learned-at (orange) skill thresholds; recipes not in the map
-/// keep a previously stored threshold for the same spell (so browser refreshes
-/// do not drop them), else fall back to item-taught required skill. Returns the
-/// recipe count.
-pub fn sync_umbral_catalog(mut snapshot: Snapshot, doc: RecipeDoc, items: ItemsSnapshot, recipe_skills: Map<i64, i64>) -> u64 {
+/// spell ids to learned-at (orange) skill thresholds and special-source flags;
+/// recipes not in the table keep a previously stored threshold/flag for the
+/// same spell (so browser refreshes do not drop them), else fall back to the
+/// item-taught required skill or yellow. Returns the recipe count.
+pub fn sync_umbral_catalog(mut snapshot: Snapshot, doc: RecipeDoc, items: ItemsSnapshot, recipe_skills: RecipeSkillInfo) -> u64 {
     let existing_skills: Map<i64, i64> = Map.new<i64, i64>()
+    let existing_special: Set<i64> = Set.new<i64>()
     for p in snapshot.professions {
         for old in p.recipes {
-            if old.spell is .Some(spell) && old.learn_skill is .Some(learned) {
-                existing_skills.insert(spell, learned)
+            if old.spell is .Some(spell) {
+                if old.learn_skill is .Some(learned) {
+                    existing_skills.insert(spell, learned)
+                }
+                if old.special_source {
+                    let _ = existing_special.insert(spell)
+                }
             }
         }
     }
@@ -294,13 +300,24 @@ pub fn sync_umbral_catalog(mut snapshot: Snapshot, doc: RecipeDoc, items: ItemsS
             }
         }
         let known_learn: Option<i64> = if rec.spell is .Some(spell) {
-            if recipe_skills.lookup(spell) is .Some(learned) {
+            if recipe_skills.learn_by_spell.lookup(spell) is .Some(learned) {
                 .Some(learned)
             } else {
                 existing_skills.lookup(spell)
             }
         } else {
             .None
+        }
+        let special_source: bool = if rec.spell is .Some(spell) {
+            if recipe_skills.special_spells.contains(spell) {
+                true
+            } else if recipe_skills.learn_by_spell.contains(spell) {
+                false
+            } else {
+                existing_special.contains(spell)
+            }
+        } else {
+            false
         }
         let learn_skill: Option<i64> = if known_learn is .Some(learned) {
             .Some(learned)
@@ -318,6 +335,7 @@ pub fn sync_umbral_catalog(mut snapshot: Snapshot, doc: RecipeDoc, items: ItemsS
             product_quantity: product_qty,
             required_skill: rec.skill,
             learn_skill,
+            special_source,
             yellow: rec.yellow ?? 0i64,
             grey: rec.grey ?? 0i64,
             needs_recipe_item: rec.taught_by.len() > 0,
